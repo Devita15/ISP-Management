@@ -954,11 +954,7 @@ const populateOptions = [
 //     });
 //   }
 // };
-
-
 //******************* resolve live reseller stock issue *********************
-
-
 export const getAllStockRequests = async (req, res) => {
   try {
     const { hasAccess, permissions, userCenter } = checkStockRequestPermissions(
@@ -969,8 +965,7 @@ export const getAllStockRequests = async (req, res) => {
     if (!hasAccess) {
       return res.status(403).json({
         success: false,
-        message:
-          "Access denied. indent_own_center or indent_all_center permission required.",
+        message: "Access denied. indent_own_center or indent_all_center permission required.",
       });
     }
     
@@ -979,91 +974,288 @@ export const getAllStockRequests = async (req, res) => {
       limit = 100,
       sortBy = "createdAt",
       sortOrder = "desc",
-      ...filterParams
+      startDate,
+      endDate,
+      status,
+      center: centerId,
+      reseller: resellerId,
+      orderNumber,
+      challanNo,
+      ...otherParams
     } = req.query;
 
-    let filter = buildFilter(filterParams);
+    // ============ DEBUGGING LOGS ============
+    console.log('=== REQUEST QUERY PARAMETERS ===');
+    console.log('startDate:', startDate);
+    console.log('endDate:', endDate);
+    console.log('status:', status);
+    console.log('centerId:', centerId);
+    console.log('resellerId:', resellerId);
+    console.log('================================');
 
-    if (filterParams.reseller) {
-      const resellerFilter = buildArrayFilter(filterParams.reseller);
-      let centerFilter = {};
+    // Build filter properly
+    let filter = {};
+
+    // ============ 1. HANDLE STATUS FILTER ============
+    if (status) {
+      if (Array.isArray(status)) {
+        filter.status = { $in: status };
+      } else if (status.includes(',')) {
+        filter.status = { $in: status.split(',') };
+      } else {
+        filter.status = status;
+      }
+      console.log('✅ Status filter:', filter.status);
+    }
+
+    // ============ 2. HANDLE DATE RANGE FILTER ============
+    if (startDate || endDate) {
+      filter.createdAt = {};
       
-      if (resellerFilter) {
-        if (Array.isArray(resellerFilter.$in)) {
-          centerFilter.reseller = { 
-            $in: resellerFilter.$in.map(id => 
-              mongoose.Types.ObjectId.isValid(id) ? new mongoose.Types.ObjectId(id) : id
-            )
-          };
-        } else if (mongoose.Types.ObjectId.isValid(resellerFilter)) {
-          centerFilter.reseller = new mongoose.Types.ObjectId(resellerFilter);
-        } else {
-          centerFilter.reseller = resellerFilter;
+      if (startDate) {
+        const start = new Date(startDate);
+        if (isNaN(start.getTime())) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid startDate format. Please use YYYY-MM-DD format."
+          });
         }
-
-        const matchingCenters = await Center.find(centerFilter).select('_id');
-        const centerIds = matchingCenters.map(center => center._id);
-
-        if (centerIds.length > 0) {
-          if (filter.center) {
-            if (filter.center.$in) {
-              filter.center.$in = filter.center.$in.filter(centerId => 
-                centerIds.some(matchingId => matchingId.toString() === centerId.toString())
-              );
-            } else {
-              if (!centerIds.some(id => id.toString() === filter.center.toString())) {
-                filter.center = { $in: [] };
-              }
-            }
-          } else {
-            filter.center = { $in: centerIds };
-          }
-        } else {
-          filter.center = { $in: [] };
+        start.setHours(0, 0, 0, 0);
+        filter.createdAt.$gte = start;
+        console.log('✅ Start date filter:', start);
+      }
+      
+      if (endDate) {
+        const end = new Date(endDate);
+        if (isNaN(end.getTime())) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid endDate format. Please use YYYY-MM-DD format."
+          });
         }
+        end.setHours(23, 59, 59, 999);
+        filter.createdAt.$lte = end;
+        console.log('✅ End date filter:', end);
       }
     }
 
+    // ============ 3. HANDLE ORDER NUMBER FILTER ============
+    if (orderNumber) {
+      filter.orderNumber = { $regex: orderNumber, $options: 'i' };
+    }
+
+    // ============ 4. HANDLE CHALLAN NUMBER FILTER ============
+    if (challanNo) {
+      filter.challanNo = { $regex: challanNo, $options: 'i' };
+    }
+
+    // ============ 5. HANDLE RESELLER FILTER ============
+    let resellerCenterIds = null;
+    
+    if (resellerId) {
+      console.log('🔍 Processing reseller filter with ID:', resellerId);
+      
+      if (!mongoose.Types.ObjectId.isValid(resellerId)) {
+        console.log('❌ Invalid reseller ID format:', resellerId);
+        return res.status(400).json({
+          success: false,
+          message: `Invalid reseller ID format: ${resellerId}`
+        });
+      }
+      
+      const Reseller = mongoose.model("Reseller");
+      const resellerExists = await Reseller.findById(resellerId);
+      
+      if (!resellerExists) {
+        console.log('❌ Reseller not found with ID:', resellerId);
+        return res.status(404).json({
+          success: false,
+          message: `No reseller found with ID: ${resellerId}`
+        });
+      }
+      
+      console.log('✅ Found reseller:', resellerExists.businessName);
+      
+      const Center = mongoose.model("Center");
+      const matchingCenters = await Center.find({ 
+        reseller: new mongoose.Types.ObjectId(resellerId),
+        centerType: "Center"
+      }).select('_id');
+      
+      console.log(`📊 Found ${matchingCenters.length} centers for this reseller`);
+      
+      if (matchingCenters.length === 0) {
+        return res.status(200).json({
+          success: true,
+          message: "No stock requests found for this reseller",
+          data: [],
+          pagination: {
+            currentPage: parseInt(page),
+            totalPages: 0,
+            totalItems: 0,
+            itemsPerPage: parseInt(limit),
+          },
+          filters: { status: {}, total: 0 },
+        });
+      }
+      
+      resellerCenterIds = matchingCenters.map(c => c._id);
+      console.log('Reseller center IDs:', resellerCenterIds.map(id => id.toString()));
+    }
+
+    // ============ 6. HANDLE CENTER FILTER WITH RESELLER INTERSECTION ============
+    if (resellerCenterIds) {
+      if (centerId) {
+        let requestedCenterIds = [];
+        
+        if (Array.isArray(centerId)) {
+          requestedCenterIds = centerId.map(c => new mongoose.Types.ObjectId(c));
+        } else if (centerId.includes(',')) {
+          requestedCenterIds = centerId.split(',').map(c => new mongoose.Types.ObjectId(c));
+        } else if (mongoose.Types.ObjectId.isValid(centerId)) {
+          requestedCenterIds = [new mongoose.Types.ObjectId(centerId)];
+        }
+        
+        const intersectionIds = requestedCenterIds.filter(requestedId => 
+          resellerCenterIds.some(resellerId => resellerId.toString() === requestedId.toString())
+        );
+        
+        if (intersectionIds.length === 0) {
+          return res.status(200).json({
+            success: true,
+            message: "No stock requests found matching both reseller and center filters",
+            data: [],
+            pagination: {
+              currentPage: parseInt(page),
+              totalPages: 0,
+              totalItems: 0,
+              itemsPerPage: parseInt(limit),
+            },
+            filters: { status: {}, total: 0 },
+          });
+        }
+        
+        filter.center = { $in: intersectionIds };
+        console.log('✅ Combined reseller + center filter:', filter.center);
+      } else {
+        filter.center = { $in: resellerCenterIds };
+        console.log('✅ Reseller-only filter:', filter.center);
+      }
+    } else if (centerId) {
+      if (Array.isArray(centerId)) {
+        filter.center = { $in: centerId.map(c => new mongoose.Types.ObjectId(c)) };
+      } else if (centerId.includes(',')) {
+        filter.center = { $in: centerId.split(',').map(c => new mongoose.Types.ObjectId(c)) };
+      } else if (mongoose.Types.ObjectId.isValid(centerId)) {
+        filter.center = new mongoose.Types.ObjectId(centerId);
+      } else {
+        filter.center = centerId;
+      }
+      console.log('✅ Center-only filter:', filter.center);
+    }
+
+    // ============ 7. APPLY USER CENTER PERMISSION FILTER ============
     if (
       permissions.indent_own_center &&
       !permissions.indent_all_center &&
       userCenter
     ) {
       const userCenterId = userCenter._id || userCenter;
+      console.log('🔒 Applying user center restriction:', userCenterId.toString());
+      
       if (filter.center) {
         if (filter.center.$in) {
           filter.center.$in = filter.center.$in.filter(centerId => 
             centerId.toString() === userCenterId.toString()
           );
-        } else {
+          if (filter.center.$in.length === 0) {
+            filter.center = { $in: [] };
+          }
+        } else if (filter.center._id) {
+          if (filter.center._id.toString() !== userCenterId.toString()) {
+            filter.center = { $in: [] };
+          }
+        } else if (filter.center.toString) {
           if (filter.center.toString() !== userCenterId.toString()) {
             filter.center = { $in: [] };
           }
+        } else {
+          filter.center = userCenterId;
         }
       } else {
         filter.center = userCenterId;
       }
     }
 
-    const sortOptions = buildSortOptions(sortBy, sortOrder);
+    // ============ 8. HANDLE OTHER FILTER PARAMETERS ============
+    Object.keys(otherParams).forEach(key => {
+      if (otherParams[key] && key !== 'page' && key !== 'limit' && key !== 'sortBy' && key !== 'sortOrder') {
+        filter[key] = otherParams[key];
+      }
+    });
 
-    console.log('Final filter for query:', JSON.stringify(filter, null, 2));
+    // Build sort options
+    const sortOptions = {};
+    sortOptions[sortBy] = sortOrder === 'desc' ? -1 : 1;
+
+    console.log('=== FINAL FILTER ===');
+    console.log(JSON.stringify(filter, null, 2));
+    console.log('===================');
+
+    // ============ FIXED POPULATE OPTIONS ============
+    const populateOptions = [
+      { 
+        path: 'center', 
+        select: 'centerName centerCode reseller area city addressLine1', 
+        populate: { 
+          path: 'reseller', 
+          select: 'businessName name mobile email' 
+        } 
+      },
+      { 
+        path: 'products.product', 
+        select: 'name sku modelNumber brand category productTitle' // Added productTitle field
+      },
+      { 
+        path: 'createdBy', 
+        select: 'name email' 
+      },
+      { 
+        path: 'updatedBy', 
+        select: 'name email' 
+      },
+      { 
+        path: 'approvalInfo.approvedBy', 
+        select: 'name email' 
+      },
+      { 
+        path: 'shippingInfo.shippedBy', 
+        select: 'name email' 
+      },
+      { 
+        path: 'receivingInfo.receivedBy', 
+        select: 'name email' 
+      }
+    ];
+
+    // Execute query with proper population
+    let stockRequestsQuery = StockRequest.find(filter)
+      .populate(populateOptions)
+      .sort(sortOptions)
+      .limit(parseInt(limit))
+      .skip((parseInt(page) - 1) * parseInt(limit))
+      .lean();
 
     const [stockRequests, total, statusCounts] = await Promise.all([
-      StockRequest.find(filter)
-        .populate(populateOptions)
-        .sort(sortOptions)
-        .limit(parseInt(limit))
-        .skip((parseInt(page) - 1) * parseInt(limit))
-        .lean(),
-
+      stockRequestsQuery,
       StockRequest.countDocuments(filter),
-
       StockRequest.aggregate([
         { $match: filter },
         { $group: { _id: "$status", count: { $sum: 1 } } },
       ]),
     ]);
+
+    console.log(`📊 Query results: ${stockRequests.length} records found out of ${total} total`);
 
     if (stockRequests.length === 0) {
       return res.status(200).json({
@@ -1080,6 +1272,7 @@ export const getAllStockRequests = async (req, res) => {
       });
     }
 
+    // Get center stock data
     const stockMap = await getBulkCenterStock(stockRequests);
     
     // Get reseller stock data for all centers
@@ -1091,11 +1284,13 @@ export const getAllStockRequests = async (req, res) => {
     const allProductIds = [];
     
     stockRequests.forEach(request => {
-      request.products.forEach(product => {
-        if (product.product?._id) {
-          allProductIds.push(product.product._id.toString());
-        }
-      });
+      if (request.products && Array.isArray(request.products)) {
+        request.products.forEach(product => {
+          if (product.product?._id) {
+            allProductIds.push(product.product._id.toString());
+          }
+        });
+      }
     });
     
     // Get unique product IDs
@@ -1103,25 +1298,32 @@ export const getAllStockRequests = async (req, res) => {
     
     if (centerIds.length > 0 && uniqueProductIds.length > 0) {
       // Get centers with their reseller information
+      const Center = mongoose.model("Center");
       const centersWithResellers = await Center.find({
         _id: { $in: centerIds }
-      }).populate('reseller', '_id businessName').select('_id reseller');
+      }).populate('reseller', '_id businessName name email mobile').select('_id reseller');
       
-      // Create map of center ID to reseller ID
+      // Create map of center ID to reseller info
       centersWithResellers.forEach(center => {
         if (center.reseller) {
-          centerToResellerMap.set(center._id.toString(), center.reseller._id);
+          centerToResellerMap.set(center._id.toString(), {
+            resellerId: center.reseller._id,
+            businessName: center.reseller.businessName,
+            name: center.reseller.name,
+            email: center.reseller.email,
+            mobile: center.reseller.mobile
+          });
         }
       });
       
       // Get all unique reseller IDs
-      const uniqueResellerIds = [...new Set([...centerToResellerMap.values()])];
+      const uniqueResellerIds = [...new Set([...centerToResellerMap.values()].map(r => r.resellerId.toString()))];
       
       if (uniqueResellerIds.length > 0) {
         // Fetch reseller stock data in bulk
         const ResellerStock = mongoose.model("ResellerStock");
         const resellerStocks = await ResellerStock.find({
-          reseller: { $in: uniqueResellerIds },
+          reseller: { $in: uniqueResellerIds.map(id => new mongoose.Types.ObjectId(id)) },
           product: { $in: uniqueProductIds.map(id => new mongoose.Types.ObjectId(id)) }
         }).lean();
         
@@ -1135,22 +1337,11 @@ export const getAllStockRequests = async (req, res) => {
           let availableSerials = [];
           
           if (stock.serialNumbers && stock.serialNumbers.length > 0) {
-            // Count by source type from serial numbers
-            const availableSerialsArray = stock.serialNumbers.filter(sn => 
-              sn.status === "available"
-            );
-            
+            const availableSerialsArray = stock.serialNumbers.filter(sn => sn.status === "available");
             availableSerials = availableSerialsArray.map(sn => sn.serialNumber);
-            
-            damageRepairCount = availableSerialsArray.filter(
-              sn => sn.sourceType === "damage_repair"
-            ).length;
-            
-            centerReturnCount = availableSerialsArray.filter(
-              sn => sn.sourceType === "center_return"
-            ).length;
+            damageRepairCount = availableSerialsArray.filter(sn => sn.sourceType === "damage_repair").length;
+            centerReturnCount = availableSerialsArray.filter(sn => sn.sourceType === "center_return").length;
           } else {
-            // For non-serialized products, use sourceBreakdown
             damageRepairCount = stock.sourceBreakdown?.damageRepairQuantity || 0;
             centerReturnCount = stock.sourceBreakdown?.centerReturnQuantity || 0;
           }
@@ -1161,30 +1352,22 @@ export const getAllStockRequests = async (req, res) => {
             consumedQuantity: stock.consumedQuantity || 0,
             damagedQuantity: stock.damagedQuantity || 0,
             repairQuantity: stock.repairQuantity || 0,
-            sourceBreakdown: stock.sourceBreakdown || {
+            sourceBreakdown: {
               damageRepairQuantity: damageRepairCount,
               centerReturnQuantity: centerReturnCount,
               directPurchaseQuantity: (stock.availableQuantity || 0) - damageRepairCount - centerReturnCount
             },
             availableSerials: availableSerials,
-            availableSerialsCount: availableSerials.length,
-            damageRepairSerialsCount: damageRepairCount,
-            centerReturnSerialsCount: centerReturnCount
+            availableSerialsCount: availableSerials.length
           });
         });
       }
     }
 
-    // Define default reseller stock object at a higher scope so it can be reused
+    // Define default reseller stock object
     const defaultResellerStock = {
       totalQuantity: 0,
       availableQuantity: 0,
-      availableBreakdown: {
-        damageRepair: 0,
-        centerReturn: 0,
-        directPurchase: 0,
-        total: 0
-      },
       sourceBreakdown: {
         damageRepairQuantity: 0,
         centerReturnQuantity: 0,
@@ -1192,101 +1375,77 @@ export const getAllStockRequests = async (req, res) => {
       },
       availableSerials: [],
       availableSerialsCount: 0,
-      damageRepairCount: 0,
-      centerReturnCount: 0,
       hasResellerStock: false
     };
 
     const stockRequestsWithEnhancedData = stockRequests.map((request) => {
-      const centerId = request.center?._id?.toString();
-      const resellerId = centerId ? centerToResellerMap.get(centerId) : null;
+      const centerInfo = request.center?._id ? centerToResellerMap.get(request.center._id.toString()) : null;
       
-      const productsWithEnhancedData = request.products.map((product) => {
-        if (!product.product?._id || !request.center?._id) return product;
+      const productsWithEnhancedData = (request.products || []).map((product) => {
+        if (!product.product?._id || !request.center?._id) {
+          // If product is not populated properly, try to get product name
+          if (product.product && typeof product.product === 'object') {
+            return {
+              ...product,
+              productName: product.product.name || product.product.productTitle || 'Unknown Product',
+              centerStockQuantity: 0,
+              resellerStock: defaultResellerStock
+            };
+          }
+          return {
+            ...product,
+            productName: 'Unknown Product',
+            centerStockQuantity: 0,
+            resellerStock: defaultResellerStock
+          };
+        }
 
         const stockKey = `${request.center._id}_${product.product._id}`;
         const centerStockQuantity = stockMap.get(stockKey) || 0;
         
         // Get reseller stock data
         let resellerStockInfo = null;
-        if (resellerId) {
-          const resellerStockKey = `${resellerId}_${product.product._id}`;
+        if (centerInfo) {
+          const resellerStockKey = `${centerInfo.resellerId}_${product.product._id}`;
           resellerStockInfo = resellerStockMap.get(resellerStockKey);
         }
 
+        // Extract product name properly
+        const productName = product.product.name || 
+                           product.product.productTitle || 
+                           product.product.sku || 
+                           'Unknown Product';
+
         return {
           ...product,
+          productName: productName, // Add product name for easy access
+          productDetails: {
+            _id: product.product._id,
+            name: productName,
+            sku: product.product.sku,
+            modelNumber: product.product.modelNumber,
+            brand: product.product.brand,
+            category: product.product.category
+          },
           centerStockQuantity,
           resellerStock: resellerStockInfo ? {
             totalQuantity: resellerStockInfo.totalQuantity || 0,
             availableQuantity: resellerStockInfo.availableQuantity || 0,
-            availableBreakdown: {
-              damageRepair: resellerStockInfo.sourceBreakdown?.damageRepairQuantity || 0,
-              centerReturn: resellerStockInfo.sourceBreakdown?.centerReturnQuantity || 0,
-              directPurchase: resellerStockInfo.sourceBreakdown?.directPurchaseQuantity || 0,
-              total: resellerStockInfo.availableQuantity || 0
-            },
-            sourceBreakdown: resellerStockInfo.sourceBreakdown || {
-              damageRepairQuantity: 0,
-              centerReturnQuantity: 0,
-              directPurchaseQuantity: 0
-            },
+            sourceBreakdown: resellerStockInfo.sourceBreakdown || defaultResellerStock.sourceBreakdown,
             availableSerials: resellerStockInfo.availableSerials || [],
             availableSerialsCount: resellerStockInfo.availableSerialsCount || 0,
-            damageRepairCount: resellerStockInfo.damageRepairSerialsCount || 0,
-            centerReturnCount: resellerStockInfo.centerReturnSerialsCount || 0,
             hasResellerStock: true
           } : defaultResellerStock
         };
       });
 
-      // Calculate totals for the request with safe access
-      const resellerStockTotals = productsWithEnhancedData.reduce((totals, product) => {
-        const resellerStock = product.resellerStock || defaultResellerStock;
-        const availableBreakdown = resellerStock.availableBreakdown || defaultResellerStock.availableBreakdown;
-        
-        totals.totalAvailable += resellerStock.availableQuantity || 0;
-        totals.damageRepair += availableBreakdown.damageRepair || 0;
-        totals.centerReturn += availableBreakdown.centerReturn || 0;
-        totals.directPurchase += availableBreakdown.directPurchase || 0;
-        return totals;
-      }, {
-        totalAvailable: 0,
-        damageRepair: 0,
-        centerReturn: 0,
-        directPurchase: 0
-      });
-
       return {
         ...request,
         products: productsWithEnhancedData,
-        stockSummary: {
-          centerStock: productsWithEnhancedData.reduce((sum, product) => 
-            sum + (product.centerStockQuantity || 0), 0
-          ),
-          resellerStock: {
-            totalAvailable: resellerStockTotals.totalAvailable,
-            breakdown: {
-              damageRepair: resellerStockTotals.damageRepair,
-              centerReturn: resellerStockTotals.centerReturn,
-              directPurchase: resellerStockTotals.directPurchase,
-              percentage: {
-                damageRepair: resellerStockTotals.totalAvailable > 0 ? 
-                  Math.round((resellerStockTotals.damageRepair / resellerStockTotals.totalAvailable) * 100) : 0,
-                centerReturn: resellerStockTotals.totalAvailable > 0 ? 
-                  Math.round((resellerStockTotals.centerReturn / resellerStockTotals.totalAvailable) * 100) : 0,
-                directPurchase: resellerStockTotals.totalAvailable > 0 ? 
-                  Math.round((resellerStockTotals.directPurchase / resellerStockTotals.totalAvailable) * 100) : 0
-              }
-            }
-          },
-          resellerInfo: resellerId ? {
-            hasReseller: true,
-            resellerId: resellerId
-          } : {
-            hasReseller: false
-          }
-        }
+        resellerInfo: centerInfo || null,
+        centerInfo: request.center,
+        requestNumber: request.orderNumber, // Alias for easy access
+        requestStatus: request.status // Alias for easy access
       };
     });
 
@@ -1294,33 +1453,6 @@ export const getAllStockRequests = async (req, res) => {
       acc[stat._id] = stat.count;
       return acc;
     }, {});
-
-    // Calculate overall statistics across all requests with safe access
-    const overallStats = stockRequestsWithEnhancedData.reduce((stats, request) => {
-      stats.totalRequests += 1;
-      
-      const stockSummary = request.stockSummary || { resellerStock: { totalAvailable: 0, breakdown: {} } };
-      const resellerStock = stockSummary.resellerStock || { totalAvailable: 0, breakdown: {} };
-      const breakdown = resellerStock.breakdown || {};
-      
-      stats.totalResellerAvailable += resellerStock.totalAvailable || 0;
-      stats.totalDamageRepair += breakdown.damageRepair || 0;
-      stats.totalCenterReturn += breakdown.centerReturn || 0;
-      stats.totalDirectPurchase += breakdown.directPurchase || 0;
-      
-      if (stockSummary.resellerInfo?.hasReseller) {
-        stats.requestsWithReseller += 1;
-      }
-      
-      return stats;
-    }, {
-      totalRequests: 0,
-      totalResellerAvailable: 0,
-      totalDamageRepair: 0,
-      totalCenterReturn: 0,
-      totalDirectPurchase: 0,
-      requestsWithReseller: 0
-    });
 
     res.status(200).json({
       success: true,
@@ -1335,26 +1467,6 @@ export const getAllStockRequests = async (req, res) => {
       filters: {
         status: statusStats,
         total: total,
-      },
-      summary: {
-        overallResellerStock: {
-          totalAvailable: overallStats.totalResellerAvailable,
-          breakdown: {
-            damageRepair: overallStats.totalDamageRepair,
-            centerReturn: overallStats.totalCenterReturn,
-            directPurchase: overallStats.totalDirectPurchase
-          },
-          percentage: {
-            damageRepair: overallStats.totalResellerAvailable > 0 ? 
-              Math.round((overallStats.totalDamageRepair / overallStats.totalResellerAvailable) * 100) : 0,
-            centerReturn: overallStats.totalResellerAvailable > 0 ? 
-              Math.round((overallStats.totalCenterReturn / overallStats.totalResellerAvailable) * 100) : 0,
-            directPurchase: overallStats.totalResellerAvailable > 0 ? 
-              Math.round((overallStats.totalDirectPurchase / overallStats.totalResellerAvailable) * 100) : 0
-          }
-        },
-        requestsWithResellerStock: overallStats.requestsWithReseller,
-        totalRequestsWithReseller: overallStats.totalRequests
       }
     });
   } catch (error) {
@@ -3047,8 +3159,7 @@ export const approveStockRequest = async (req, res) => {
     if (!hasAccess) {
       return res.status(403).json({
         success: false,
-        message:
-          "Access denied. stock_transfer_approve_from_outlet or manage_indent permission required.",
+        message: "Access denied. stock_transfer_approve_from_outlet or manage_indent permission required.",
       });
     }
 
@@ -3058,7 +3169,7 @@ export const approveStockRequest = async (req, res) => {
     const stockRequest = await StockRequest.findById(id)
       .populate("center", "reseller centerType centerName centerCode")
       .populate("warehouse", "centerType centerName centerCode");
-    
+
     if (!stockRequest) {
       return res.status(404).json({
         success: false,
@@ -3069,8 +3180,7 @@ export const approveStockRequest = async (req, res) => {
     if (!checkCenterAccess(stockRequest, userCenter, permissions)) {
       return res.status(403).json({
         success: false,
-        message:
-          "Access denied. You can only approve stock requests from your own center.",
+        message: "Access denied. You can only approve stock requests from your own center.",
       });
     }
 
@@ -3082,12 +3192,9 @@ export const approveStockRequest = async (req, res) => {
       });
     }
 
-    // Get reseller ID from the center making the request
     const resellerId = stockRequest.center?.reseller?._id || stockRequest.center?.reseller;
-    
-    // Check center type - only "Center" type should have reseller
     const centerType = stockRequest.center?.centerType;
-    
+
     if (centerType === "Center" && !resellerId) {
       return res.status(400).json({
         success: false,
@@ -3101,7 +3208,10 @@ export const approveStockRequest = async (req, res) => {
     const OutletStock = mongoose.model("OutletStock");
     const Product = mongoose.model("Product");
 
-    // Validate product approvals and check stock availability
+    // ─────────────────────────────────────────────────────────────────────────
+    // PHASE 1: Validate all product approvals + calculate source breakdowns
+    // (NO STOCK REDUCTION - Only validation)
+    // ─────────────────────────────────────────────────────────────────────────
     if (productApprovals && productApprovals.length > 0) {
       for (const approval of productApprovals) {
         const productItem = stockRequest.products.find(
@@ -3115,21 +3225,14 @@ export const approveStockRequest = async (req, res) => {
           });
         }
 
-        // Validate approved quantity
-        if (
-          approval.approvedQuantity === undefined ||
-          approval.approvedQuantity === null
-        ) {
+        if (approval.approvedQuantity === undefined || approval.approvedQuantity === null) {
           return res.status(400).json({
             success: false,
             message: `Approved quantity is required for product ${productItem.product}`,
           });
         }
 
-        if (
-          typeof approval.approvedQuantity !== "number" ||
-          isNaN(approval.approvedQuantity)
-        ) {
+        if (typeof approval.approvedQuantity !== "number" || isNaN(approval.approvedQuantity)) {
           return res.status(400).json({
             success: false,
             message: `Approved quantity must be a valid number for product ${productItem.product}`,
@@ -3143,32 +3246,27 @@ export const approveStockRequest = async (req, res) => {
           });
         }
 
-        // if (approval.approvedQuantity > productItem.quantity) {
-        //   return res.status(400).json({
-        //     success: false,
-        //     message: `Approved quantity (${approval.approvedQuantity}) cannot exceed requested quantity (${productItem.quantity}) for product ${productItem.product}`,
-        //   });
-        // }
-
-        if (
-          approval.approvedQuantity === 0 &&
-          (!approval.approvedRemark || approval.approvedRemark.trim() === "")
-        ) {
+        if (approval.approvedQuantity === 0 && (!approval.approvedRemark || approval.approvedRemark.trim() === "")) {
           return res.status(400).json({
             success: false,
             message: `Approval remark is required when approved quantity is zero for product ${productItem.product}`,
           });
         }
 
-        // Calculate source breakdown for approved quantity
         const productDoc = await Product.findById(approval.productId);
-        const tracksSerialNumbers = productDoc?.trackSerialNumber === "Yes";
-        
-        // Get current stock levels
+        if (!productDoc) {
+          return res.status(400).json({
+            success: false,
+            message: `Product document not found for ID ${approval.productId}`,
+          });
+        }
+
+        const tracksSerialNumbers = productDoc.trackSerialNumber === "Yes";
+
         let resellerAvailable = 0;
         let outletAvailable = 0;
         let hasResellerStock = false;
-        
+
         if (resellerId) {
           const resellerStock = await ResellerStock.findOne({
             reseller: resellerId,
@@ -3180,35 +3278,39 @@ export const approveStockRequest = async (req, res) => {
           }
         }
 
-        const outletStock = await OutletStock.findOne({
+        const outletStockDoc = await OutletStock.findOne({
           outlet: stockRequest.warehouse,
           product: approval.productId,
         });
-        if (outletStock) {
-          outletAvailable = outletStock.availableQuantity || 0;
+        if (outletStockDoc) {
+          outletAvailable = outletStockDoc.availableQuantity || 0;
         }
 
-        // Calculate source breakdown based on availability
         let fromResellerQty = 0;
         let fromOutletQty = 0;
         let fromResellerSerials = [];
         let fromOutletSerials = [];
 
         if (tracksSerialNumbers && approval.approvedSerials && approval.approvedSerials.length > 0) {
-          // For serialized products, distribute based on where serials are available
+          if (approval.approvedSerials.length !== approval.approvedQuantity) {
+            return res.status(400).json({
+              success: false,
+              message: `Number of serial numbers (${approval.approvedSerials.length}) must match approved quantity (${approval.approvedQuantity}) for product ${productDoc.productTitle}`,
+            });
+          }
+
           const serials = approval.approvedSerials;
-          
-          // First check reseller stock for serials
+
           if (hasResellerStock && resellerAvailable > 0) {
             const resellerStockDoc = await ResellerStock.findOne({
               reseller: resellerId,
               product: approval.productId,
             });
-            
+
             if (resellerStockDoc) {
               for (const serialNumber of serials) {
                 const serial = resellerStockDoc.serialNumbers.find(
-                  sn => sn.serialNumber === serialNumber && sn.status === "available"
+                  (sn) => sn.serialNumber === serialNumber && sn.status === "available"
                 );
                 if (serial) {
                   fromResellerSerials.push(serialNumber);
@@ -3216,47 +3318,19 @@ export const approveStockRequest = async (req, res) => {
               }
             }
           }
-          
-          // Remaining serials come from outlet
+
           fromOutletSerials = serials.filter(
-            sn => !fromResellerSerials.includes(sn)
+            (sn) => !fromResellerSerials.includes(sn)
           );
-          
+
           fromResellerQty = fromResellerSerials.length;
           fromOutletQty = fromOutletSerials.length;
-        } else {
-          // For non-serialized products, use proportional distribution
-          // Priority: Reseller stock first, then outlet
-          fromResellerQty = Math.min(approval.approvedQuantity, resellerAvailable);
-          fromOutletQty = approval.approvedQuantity - fromResellerQty;
-        }
 
-        // Store source breakdown in the approval object
-        approval.sourceBreakdown = {
-          fromReseller: {
-            quantity: fromResellerQty,
-            serials: fromResellerSerials
-          },
-          fromOutlet: {
-            quantity: fromOutletQty,
-            serials: fromOutletSerials
-          },
-          totalApproved: approval.approvedQuantity
-        };
-
-        // Validate that total matches
-        if (fromResellerQty + fromOutletQty !== approval.approvedQuantity) {
-          return res.status(400).json({
-            success: false,
-            message: `Source breakdown calculation error for product ${productDoc?.productTitle}. Expected ${approval.approvedQuantity}, got Reseller: ${fromResellerQty}, Outlet: ${fromOutletQty}`,
-          });
-        }
-
-        if (tracksSerialNumbers && approval.approvedSerials) {
-          if (approval.approvedSerials.length !== approval.approvedQuantity) {
+          // Only validate availability - DO NOT REDUCE STOCK
+          if (fromOutletQty > outletAvailable) {
             return res.status(400).json({
               success: false,
-              message: `Number of serial numbers (${approval.approvedSerials.length}) must match approved quantity (${approval.approvedQuantity}) for product ${productDoc.productTitle}`,
+              message: `Insufficient outlet stock for product "${productDoc.productTitle}". Outlet available: ${outletAvailable}, required from outlet: ${fromOutletQty}`,
             });
           }
 
@@ -3265,136 +3339,87 @@ export const approveStockRequest = async (req, res) => {
               reseller: resellerId,
               product: approval.productId,
             });
-            
+
             for (const serialNumber of fromResellerSerials) {
               const serial = resellerStockDoc?.serialNumbers.find(
-                sn => sn.serialNumber === serialNumber && sn.status === "available"
+                (sn) => sn.serialNumber === serialNumber && sn.status === "available"
               );
               if (!serial) {
                 return res.status(400).json({
                   success: false,
-                  message: `Serial number ${serialNumber} is not available in reseller stock for product ${productDoc.productTitle}`,
+                  message: `Serial number ${serialNumber} is not available in reseller stock for product "${productDoc.productTitle}"`,
                 });
               }
             }
           }
 
-          if (fromOutletSerials.length > 0 && outletStock) {
+          if (fromOutletSerials.length > 0 && outletStockDoc) {
             for (const serialNumber of fromOutletSerials) {
-              const serial = outletStock.serialNumbers.find(
-                sn => sn.serialNumber === serialNumber && sn.status === "available"
+              const serial = outletStockDoc.serialNumbers.find(
+                (sn) => sn.serialNumber === serialNumber && sn.status === "available"
               );
               if (!serial) {
                 return res.status(400).json({
                   success: false,
-                  message: `Serial number ${serialNumber} is not available in outlet stock for product ${productDoc.productTitle}`,
+                  message: `Serial number ${serialNumber} is not available in outlet stock for product "${productDoc.productTitle}"`,
                 });
               }
             }
           }
-        }
-      }
+        } else {
+          if (approval.approvedQuantity > 0) {
+            fromResellerQty = Math.min(approval.approvedQuantity, resellerAvailable);
+            const remaining = approval.approvedQuantity - fromResellerQty;
 
-      // Update outlet stock (mark as in_transit)
-      for (const approval of productApprovals) {
-        if (approval.approvedQuantity > 0 && approval.sourceBreakdown.fromOutlet.quantity > 0) {
-          const outletStock = await OutletStock.findOne({
-            outlet: stockRequest.warehouse,
-            product: approval.productId,
-          });
-
-          if (outletStock) {
-            const outletSerials = approval.sourceBreakdown.fromOutlet.serials;
-            
-            if (outletSerials.length > 0) {
-              // Mark serialized products as in_transit
-              for (const serialNumber of outletSerials) {
-                const serial = outletStock.serialNumbers.find(
-                  (sn) => sn.serialNumber === serialNumber
-                );
-
-                if (serial && serial.status === "available") {
-                  serial.status = "in_transit";
-                  serial.currentLocation = stockRequest.warehouse;
-
-                  serial.transferHistory.push({
-                    fromCenter: stockRequest.warehouse,
-                    toCenter: stockRequest.center,
-                    transferDate: new Date(),
-                    transferType: "outlet_to_center",
-                    status: "in_transit",
-                  });
-                }
-              }
-
-              outletStock.availableQuantity -= outletSerials.length;
-              outletStock.inTransitQuantity += outletSerials.length;
-            } else {
-              // Non-serialized products
-              const outletQty = approval.sourceBreakdown.fromOutlet.quantity;
-              outletStock.availableQuantity -= outletQty;
-              outletStock.inTransitQuantity += outletQty;
+            // Only validate availability - DO NOT REDUCE STOCK
+            if (remaining > outletAvailable) {
+              return res.status(400).json({
+                success: false,
+                message: `Insufficient stock for product "${productDoc.productTitle}". ` +
+                  `Reseller available: ${resellerAvailable}, Outlet available: ${outletAvailable}, ` +
+                  `Total approved: ${approval.approvedQuantity}, Total available: ${resellerAvailable + outletAvailable}`,
+              });
             }
 
-            await outletStock.save();
+            fromOutletQty = remaining;
           }
         }
 
-        // Mark reseller stock as consumed (if any)
-        if (approval.sourceBreakdown.fromReseller.quantity > 0 && resellerId) {
-          const resellerStock = await ResellerStock.findOne({
-            reseller: resellerId,
-            product: approval.productId,
+        if (fromResellerQty + fromOutletQty !== approval.approvedQuantity) {
+          return res.status(400).json({
+            success: false,
+            message: `Source breakdown mismatch for product "${productDoc.productTitle}". ` +
+              `Expected ${approval.approvedQuantity}, got Reseller: ${fromResellerQty} + Outlet: ${fromOutletQty}`,
           });
-
-          if (resellerStock) {
-            const resellerSerials = approval.sourceBreakdown.fromReseller.serials;
-            
-            if (resellerSerials.length > 0) {
-              for (const serialNumber of resellerSerials) {
-                const serial = resellerStock.serialNumbers.find(
-                  (sn) => sn.serialNumber === serialNumber
-                );
-
-                if (serial && serial.status === "available") {
-                  serial.status = "consumed";
-                  serial.currentLocation = stockRequest.center;
-                  serial.consumedDate = new Date();
-                  serial.consumedBy = userId;
-
-                  serial.transferHistory.push({
-                    fromCenter: null,
-                    toCenter: stockRequest.center,
-                    transferDate: new Date(),
-                    transferType: "outbound_transfer",
-                    remark: "Stock request approval",
-                    transferredBy: userId,
-                    referenceId: stockRequest._id
-                  });
-                }
-              }
-
-              resellerStock.availableQuantity -= resellerSerials.length;
-              resellerStock.consumedQuantity += resellerSerials.length;
-            } else {
-              // Non-serialized products from reseller
-              const resellerQty = approval.sourceBreakdown.fromReseller.quantity;
-              resellerStock.availableQuantity -= resellerQty;
-              resellerStock.consumedQuantity += resellerQty;
-            }
-
-            await resellerStock.save();
-          }
         }
+
+        approval.sourceBreakdown = {
+          fromReseller: {
+            quantity: fromResellerQty,
+            serials: fromResellerSerials,
+          },
+          fromOutlet: {
+            quantity: fromOutletQty,
+            serials: fromOutletSerials,
+          },
+          totalApproved: approval.approvedQuantity,
+        };
       }
+
+      // ─────────────────────────────────────────────────────────────────────────
+      // PHASE 2: STOCK REDUCTION COMPLETELY REMOVED
+      // No stock updates happen here anymore - only validation above
+      // ─────────────────────────────────────────────────────────────────────────
     }
 
-    // Update stock request with source breakdown
-    const updatedProducts = stockRequest.products.map(productItem => {
-      const approval = productApprovals.find(
-        pa => pa.productId.toString() === productItem.product.toString()
+    // ─────────────────────────────────────────────────────────────────────────
+    // PHASE 3: Persist updated products + call approveRequest
+    // ─────────────────────────────────────────────────────────────────────────
+    const updatedProducts = stockRequest.products.map((productItem) => {
+      const approval = productApprovals?.find(
+        (pa) => pa.productId.toString() === productItem.product.toString()
       );
-      
+
       if (approval) {
         return {
           ...productItem.toObject(),
@@ -3404,8 +3429,8 @@ export const approveStockRequest = async (req, res) => {
           sourceBreakdown: approval.sourceBreakdown || {
             fromReseller: { quantity: 0, serials: [] },
             fromOutlet: { quantity: 0, serials: [] },
-            totalApproved: 0
-          }
+            totalApproved: 0,
+          },
         };
       }
       return productItem;
@@ -3414,7 +3439,6 @@ export const approveStockRequest = async (req, res) => {
     stockRequest.products = updatedProducts;
     await stockRequest.save();
 
-    // Now call approveRequest
     const updatedRequest = await stockRequest.approveRequest(
       userId,
       productApprovals
@@ -3430,7 +3454,7 @@ export const approveStockRequest = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      message: "Stock request approved successfully",
+      message: "Stock request approved successfully (stock not deducted)",
       data: populatedRequest,
     });
   } catch (error) {
@@ -3457,7 +3481,11 @@ export const approveStockRequest = async (req, res) => {
       });
     }
 
-    if (error.code === 11000 && error.keyPattern && error.keyPattern.challanNo) {
+    if (
+      error.code === 11000 &&
+      error.keyPattern &&
+      error.keyPattern.challanNo
+    ) {
       return res.status(400).json({
         success: false,
         message: "Duplicate challan number generated. Please try again.",
@@ -5617,13 +5645,20 @@ export const markAsIncomplete = async (req, res) => {
 ///***************************** In below if outlet stock is not presnt then getting isssue then resolve this in below (change approved qty is 0 and not present in outlet stock) */
 
 export const completeIncompleteRequest = async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+  
   try {
+    console.log("========== COMPLETE INCOMPLETE REQUEST STARTED ==========");
+    
     const { hasAccess, permissions, userCenter } = checkStockRequestPermissions(
       req,
       ["manage_indent"]
     );
 
     if (!hasAccess) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(403).json({
         success: false,
         message: "Access denied. manage_indent permission required.",
@@ -5633,8 +5668,14 @@ export const completeIncompleteRequest = async (req, res) => {
     const { id } = req.params;
     const { productApprovals, productReceipts } = req.body;
 
-    const stockRequest = await StockRequest.findById(id);
+    console.log(`Processing incomplete stock request ID: ${id}`);
+    console.log(`Product approvals: ${JSON.stringify(productApprovals, null, 2)}`);
+    console.log(`Product receipts: ${JSON.stringify(productReceipts, null, 2)}`);
+
+    const stockRequest = await StockRequest.findById(id).session(session);
     if (!stockRequest) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(404).json({
         success: false,
         message: "Stock request not found",
@@ -5642,14 +5683,17 @@ export const completeIncompleteRequest = async (req, res) => {
     }
 
     if (!checkCenterAccess(stockRequest, userCenter, permissions)) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(403).json({
         success: false,
-        message:
-          "Access denied. You can only complete incomplete stock requests from your own center.",
+        message: "Access denied. You can only complete incomplete stock requests from your own center.",
       });
     }
 
     if (stockRequest.status !== "Incompleted") {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(400).json({
         success: false,
         message: "Only incomplete stock requests can be completed",
@@ -5658,6 +5702,8 @@ export const completeIncompleteRequest = async (req, res) => {
 
     const userId = req.user?.id;
     if (!userId) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(400).json({
         success: false,
         message: "User authentication required",
@@ -5672,6 +5718,8 @@ export const completeIncompleteRequest = async (req, res) => {
         !Array.isArray(productReceipts) ||
         productReceipts.length === 0)
     ) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(400).json({
         success: false,
         message: "Either product approvals or product receipts are required",
@@ -5679,10 +5727,20 @@ export const completeIncompleteRequest = async (req, res) => {
     }
 
     const Product = mongoose.model("Product");
+    const OutletStock = mongoose.model("OutletStock");
+    const CenterStock = mongoose.model("CenterStock");
+    const ResellerStock = mongoose.model("ResellerStock");
 
+    // ============================================
+    // VALIDATION PHASE - NO DATABASE CHANGES YET
+    // ============================================
+    console.log("\n========== VALIDATION PHASE ==========");
+    
     if (productApprovals && productApprovals.length > 0) {
       for (const approval of productApprovals) {
         if (!approval.productId) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
             message: "Product ID is required for each product approval",
@@ -5693,9 +5751,11 @@ export const completeIncompleteRequest = async (req, res) => {
           approval.approvedQuantity === undefined ||
           approval.approvedQuantity === null
         ) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Approved quantity is required for product ${approval.productId}`,
+            message: `Approved quantity is required for product ID ${approval.productId}`,
           });
         }
 
@@ -5703,23 +5763,29 @@ export const completeIncompleteRequest = async (req, res) => {
           typeof approval.approvedQuantity !== "number" ||
           isNaN(approval.approvedQuantity)
         ) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Approved quantity must be a valid number for product ${approval.productId}`,
+            message: `Approved quantity must be a valid number for product ID ${approval.productId}`,
           });
         }
 
         if (approval.approvedQuantity < 0) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Approved quantity cannot be negative for product ${approval.productId}`,
+            message: `Approved quantity cannot be negative for product ID ${approval.productId}`,
           });
         }
 
         if (!Number.isInteger(approval.approvedQuantity)) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Approved quantity must be an integer for product ${approval.productId}`,
+            message: `Approved quantity must be an integer for product ID ${approval.productId}`,
           });
         }
 
@@ -5728,27 +5794,31 @@ export const completeIncompleteRequest = async (req, res) => {
         );
 
         if (!productItem) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Product ${approval.productId} not found in stock request`,
+            message: `Product with ID ${approval.productId} not found in stock request`,
           });
         }
 
-        if (approval.approvedQuantity > productItem.quantity) {
-          console.log(`[DEBUG] Approved quantity (${approval.approvedQuantity}) exceeds requested quantity (${productItem.quantity}) for product ${approval.productId}. Allowed for incomplete completion.`);
-        }
+        console.log(`  Product: ${approval.productId}`);
+        console.log(`    Requested quantity: ${productItem.quantity}`);
+        console.log(`    Approved quantity: ${approval.approvedQuantity}`);
 
         if (
           approval.approvedQuantity === 0 &&
           (!approval.approvedRemark || approval.approvedRemark.trim() === "")
         ) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Approval remark is required when approved quantity is zero for product ${approval.productId}`,
+            message: `Approval remark is required when approved quantity is zero for product ID ${approval.productId}`,
           });
         }
 
-        const productDoc = await Product.findById(approval.productId);
+        const productDoc = await Product.findById(approval.productId).session(session);
         const tracksSerialNumbers = productDoc?.trackSerialNumber === "Yes";
 
         if (tracksSerialNumbers) {
@@ -5758,9 +5828,11 @@ export const completeIncompleteRequest = async (req, res) => {
             if (approvedSerials.length > 0) {
               const uniqueSerials = new Set(approvedSerials);
               if (uniqueSerials.size !== approvedSerials.length) {
+                await session.abortTransaction();
+                session.endSession();
                 return res.status(400).json({
                   success: false,
-                  message: `Duplicate serial numbers found for product ${productDoc.productTitle}`,
+                  message: `Duplicate serial numbers found for product ${productDoc?.productTitle || approval.productId}`,
                 });
               }
             }
@@ -5769,17 +5841,21 @@ export const completeIncompleteRequest = async (req, res) => {
               approval.approvedSerials &&
               approval.approvedSerials.length > 0
             ) {
+              await session.abortTransaction();
+              session.endSession();
               return res.status(400).json({
                 success: false,
-                message: `Approved serial numbers should not be provided when approved quantity is zero for product ${productDoc.productTitle}`,
+                message: `Approved serial numbers should not be provided when approved quantity is zero for product ${productDoc?.productTitle || approval.productId}`,
               });
             }
           }
         } else {
           if (approval.approvedSerials && approval.approvedSerials.length > 0) {
+            await session.abortTransaction();
+            session.endSession();
             return res.status(400).json({
               success: false,
-              message: `Approved serial numbers should not be provided for product ${productDoc.productTitle} as it does not track serial numbers`,
+              message: `Approved serial numbers should not be provided for product ${productDoc?.productTitle || approval.productId} as it does not track serial numbers`,
             });
           }
         }
@@ -5798,6 +5874,8 @@ export const completeIncompleteRequest = async (req, res) => {
         );
 
         if (invalidResults.length > 0) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
             message: "Serial number validation failed",
@@ -5807,10 +5885,11 @@ export const completeIncompleteRequest = async (req, res) => {
       }
     }
 
-    // MODIFIED: Remove or modify the received quantity > approved quantity check
     if (productReceipts && productReceipts.length > 0) {
       for (const receipt of productReceipts) {
         if (!receipt.productId) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
             message: "Product ID is required for each product receipt",
@@ -5821,9 +5900,11 @@ export const completeIncompleteRequest = async (req, res) => {
           receipt.receivedQuantity === undefined ||
           receipt.receivedQuantity === null
         ) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Received quantity is required for product ${receipt.productId}`,
+            message: `Received quantity is required for product ID ${receipt.productId}`,
           });
         }
 
@@ -5831,23 +5912,29 @@ export const completeIncompleteRequest = async (req, res) => {
           typeof receipt.receivedQuantity !== "number" ||
           isNaN(receipt.receivedQuantity)
         ) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Received quantity must be a valid number for product ${receipt.productId}`,
+            message: `Received quantity must be a valid number for product ID ${receipt.productId}`,
           });
         }
 
         if (receipt.receivedQuantity < 0) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Received quantity cannot be negative for product ${receipt.productId}`,
+            message: `Received quantity cannot be negative for product ID ${receipt.productId}`,
           });
         }
 
         if (!Number.isInteger(receipt.receivedQuantity)) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Received quantity must be an integer for product ${receipt.productId}`,
+            message: `Received quantity must be an integer for product ID ${receipt.productId}`,
           });
         }
 
@@ -5856,38 +5943,17 @@ export const completeIncompleteRequest = async (req, res) => {
         );
 
         if (!productItem) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `Product ${receipt.productId} not found in stock request`,
+            message: `Product with ID ${receipt.productId} not found in stock request`,
           });
-        }
-
-        let currentApprovedQuantity = productItem.approvedQuantity;
-
-        if (productApprovals && productApprovals.length > 0) {
-          const approval = productApprovals.find(
-            (pa) => pa.productId.toString() === receipt.productId.toString()
-          );
-          if (approval) {
-            currentApprovedQuantity = approval.approvedQuantity;
-          }
-        }
-
-        // MODIFIED: Don't check if received quantity exceeds approved quantity
-        // This allows completing with the quantity that was marked as received during incomplete
-        console.log(`[DEBUG] Received quantity: ${receipt.receivedQuantity}, Current approved: ${currentApprovedQuantity}`);
-        
-        // Optional: You can add a warning but not an error
-        if (receipt.receivedQuantity > currentApprovedQuantity) {
-          console.log(`[WARNING] Received quantity (${receipt.receivedQuantity}) exceeds approved quantity (${currentApprovedQuantity}) for product ${receipt.productId}. Proceeding anyway.`);
         }
       }
     }
 
-    const OutletStock = mongoose.model("OutletStock");
-    const CenterStock = mongoose.model("CenterStock");
-
-    // Use productReceipts if provided, otherwise use productApprovals
+    // Determine products to process
     const productsToProcess = productReceipts && productReceipts.length > 0 
       ? productReceipts 
       : productApprovals.map((approval) => ({
@@ -5896,275 +5962,454 @@ export const completeIncompleteRequest = async (req, res) => {
           receivedRemark: approval.receivedRemark || approval.approvedRemark || "",
         }));
 
-    // Filter out products with 0 quantity before processing
     const productsToProcessWithQuantity = productsToProcess.filter(
       product => product.receivedQuantity > 0
     );
 
-    console.log(`[DEBUG] Processing ${productsToProcessWithQuantity.length} products with non-zero quantity out of ${productsToProcess.length} total products`);
+    console.log(`\n📊 Processing ${productsToProcessWithQuantity.length} products with non-zero quantity`);
 
+    // ============================================
+    // PRE-VALIDATION: Check stock availability BEFORE making changes
+    // ============================================
+    console.log("\n========== PRE-VALIDATION - CHECKING STOCK ==========");
+    const preValidationErrors = [];
+    
     for (const receipt of productsToProcessWithQuantity) {
+      const outletStock = await OutletStock.findOne({
+        outlet: stockRequest.warehouse,
+        product: receipt.productId,
+      }).session(session);
+
+      if (!outletStock) {
+        const productDoc = await Product.findById(receipt.productId).session(session);
+        preValidationErrors.push({
+          productId: receipt.productId,
+          productName: productDoc?.productTitle || "Unknown Product",
+          message: `No stock found in outlet for product "${productDoc?.productTitle || receipt.productId}"`
+        });
+        continue;
+      }
+
+      const productDoc = await Product.findById(receipt.productId).session(session);
+      const tracksSerialNumbers = productDoc?.trackSerialNumber === "Yes";
+      const quantityToTransfer = receipt.receivedQuantity;
+
+      console.log(`\nChecking product: ${productDoc?.productTitle || receipt.productId}`);
+      console.log(`  Quantity to transfer: ${quantityToTransfer}`);
+      console.log(`  Outlet available stock: ${outletStock.availableQuantity}`);
+      console.log(`  Tracks serial numbers: ${tracksSerialNumbers}`);
+
+      if (!tracksSerialNumbers) {
+        if (outletStock.availableQuantity < quantityToTransfer) {
+          preValidationErrors.push({
+            productId: receipt.productId,
+            productName: productDoc?.productTitle || "Unknown Product",
+            available: outletStock.availableQuantity,
+            required: quantityToTransfer,
+            message: `Insufficient available stock for product "${productDoc?.productTitle}". Available: ${outletStock.availableQuantity}, Required: ${quantityToTransfer}`
+          });
+        }
+      }
+    }
+
+    if (preValidationErrors.length > 0) {
+      await session.abortTransaction();
+      session.endSession();
+      
+      const errorMessages = preValidationErrors.map(err => err.message);
+      
+      return res.status(400).json({
+        success: false,
+        message: errorMessages.join(". "),
+        errors: preValidationErrors
+      });
+    }
+
+    console.log("\n✅ Pre-validation passed - All products have sufficient stock");
+
+    // ============================================
+    // PROCESSING PHASE - DIRECTLY REDUCE FROM AVAILABLE
+    // ============================================
+    console.log("\n========== PROCESSING PHASE - STOCK MOVEMENT ==========");
+    
+    for (const receipt of productsToProcessWithQuantity) {
+      console.log(`\n========== Processing Product: ${receipt.productId} ==========`);
+      
       const productItem = stockRequest.products.find(
         (p) => p.product.toString() === receipt.productId.toString()
       );
 
       if (!productItem) {
+        await session.abortTransaction();
+        session.endSession();
         return res.status(400).json({
           success: false,
-          message: `Product ${receipt.productId} not found in stock request`,
+          message: `Product with ID ${receipt.productId} not found in stock request`,
         });
       }
 
-      const productDoc = await Product.findById(receipt.productId);
+      const productDoc = await Product.findById(receipt.productId).session(session);
       const tracksSerialNumbers = productDoc?.trackSerialNumber === "Yes";
       
       const currentApprovedQuantity = productItem.approvedQuantity || 0;
       const receivedQuantity = receipt.receivedQuantity || 0;
       
-      // Calculate the DIFFERENCE between new approved quantity and current approved quantity
       let newApprovedQuantity = currentApprovedQuantity;
+      let newApprovedSerials = productItem.approvedSerials || [];
+      
       if (productApprovals && productApprovals.length > 0) {
         const approval = productApprovals.find(
           pa => pa.productId.toString() === receipt.productId.toString()
         );
         if (approval) {
           newApprovedQuantity = approval.approvedQuantity;
+          newApprovedSerials = approval.approvedSerials || [];
         }
       }
       
       const quantityDifference = newApprovedQuantity - currentApprovedQuantity;
       const quantityToTransfer = receivedQuantity;
       
-      console.log(`[DEBUG] Processing product ${receipt.productId}:`);
-      console.log(`[DEBUG] Current approved: ${currentApprovedQuantity}`);
-      console.log(`[DEBUG] New approved: ${newApprovedQuantity}`);
-      console.log(`[DEBUG] Quantity difference: ${quantityDifference}`);
-      console.log(`[DEBUG] Received/Transfer quantity: ${quantityToTransfer}`);
+      console.log(`📊 Product: ${productDoc?.productTitle || receipt.productId}`);
+      console.log(`  Current approved: ${currentApprovedQuantity}`);
+      console.log(`  New approved: ${newApprovedQuantity}`);
+      console.log(`  Quantity difference: ${quantityDifference}`);
+      console.log(`  Quantity to transfer: ${quantityToTransfer}`);
+      console.log(`  Tracks serial numbers: ${tracksSerialNumbers}`);
       
       const outletStock = await OutletStock.findOne({
         outlet: stockRequest.warehouse,
         product: receipt.productId,
-      });
+      }).session(session);
 
       if (!outletStock) {
+        await session.abortTransaction();
+        session.endSession();
         return res.status(400).json({
           success: false,
-          message: `No stock found in outlet for product ${receipt.productId}`,
+          message: `No stock found in outlet for product "${productDoc?.productTitle || receipt.productId}"`,
         });
       }
 
-      console.log(`[DEBUG] Outlet stock before - Available: ${outletStock.availableQuantity}, InTransit: ${outletStock.inTransitQuantity}, Total: ${outletStock.totalQuantity}`);
+      console.log(`\n  BEFORE OUTLET UPDATE:`);
+      console.log(`    Available Quantity: ${outletStock.availableQuantity}`);
+      console.log(`    Total Quantity: ${outletStock.totalQuantity}`);
 
       if (tracksSerialNumbers) {
-        // Handle serialized products
+        // ============================================
+        // SERIALIZED PRODUCTS HANDLING
+        // ============================================
+        console.log(`\n  🔢 SERIALIZED PRODUCT HANDLING`);
+        
         const currentApprovedSerials = productItem.approvedSerials || [];
-        let newApprovedSerials = currentApprovedSerials;
         
-        if (productApprovals && productApprovals.length > 0) {
-          const approval = productApprovals.find(
-            pa => pa.productId.toString() === receipt.productId.toString()
-          );
-          if (approval && approval.approvedSerials) {
-            newApprovedSerials = approval.approvedSerials;
-          }
-        }
-        
-        console.log(`[DEBUG] Current approved serials: ${currentApprovedSerials.length}`);
-        console.log(`[DEBUG] New approved serials: ${newApprovedSerials.length}`);
+        console.log(`  Current approved serials (${currentApprovedSerials.length}): ${currentApprovedSerials.join(', ')}`);
+        console.log(`  New approved serials (${newApprovedSerials.length}): ${newApprovedSerials.join(', ')}`);
 
-        // If increasing approved quantity (quantityDifference > 0)
+        // Handle quantity difference (increase or decrease in approval)
         if (quantityDifference > 0) {
-          console.log(`[DEBUG] Need to mark ${quantityDifference} additional serials as in_transit`);
+          console.log(`\n  📈 Increasing approval by ${quantityDifference} units`);
           
-          // Get additional serials (the ones beyond current approved)
           const additionalSerials = newApprovedSerials.slice(currentApprovedQuantity);
           
           if (additionalSerials.length !== quantityDifference) {
+            await session.abortTransaction();
+            session.endSession();
             return res.status(400).json({
               success: false,
-              message: `Need ${quantityDifference} additional serial numbers but got ${additionalSerials.length}`,
+              message: `Need ${quantityDifference} additional serial numbers but got ${additionalSerials.length} for product "${productDoc?.productTitle}"`,
             });
           }
           
-          // Mark additional serials as in_transit
-          let newlyMarkedCount = 0;
+          // Check if additional serials are available in outlet stock
           for (const serialNumber of additionalSerials) {
             const serial = outletStock.serialNumbers.find(
               sn => sn.serialNumber === serialNumber
             );
 
-            if (serial && serial.status === "available") {
-              serial.status = "in_transit";
-              serial.currentLocation = stockRequest.warehouse;
-
-              serial.transferHistory.push({
-                fromCenter: stockRequest.warehouse,
-                toCenter: stockRequest.center,
-                transferDate: new Date(),
-                transferType: "outlet_to_center",
-                status: "in_transit",
-                remark: "Additional stock for incomplete completion",
+            if (!serial || serial.status !== "available") {
+              await session.abortTransaction();
+              session.endSession();
+              return res.status(400).json({
+                success: false,
+                message: `Serial number ${serialNumber} not available in outlet stock for product "${productDoc?.productTitle}"`,
               });
-
-              newlyMarkedCount++;
-              console.log(`[DEBUG] Marked additional serial ${serialNumber} as in_transit`);
-            } else if (serial && serial.status === "in_transit") {
-              // Already in transit (from previous incomplete marking)
-              console.log(`[DEBUG] Serial ${serialNumber} already in_transit`);
-              newlyMarkedCount++;
             }
           }
           
-          if (newlyMarkedCount > 0) {
-            outletStock.availableQuantity -= newlyMarkedCount;
-            outletStock.inTransitQuantity += newlyMarkedCount;
-            console.log(`[DEBUG] Updated outlet - Available: -${newlyMarkedCount}, InTransit: +${newlyMarkedCount}`);
-          }
+          // No stock reduction yet - just validation passed
+          console.log(`  ✅ Validated ${quantityDifference} additional serials are available`);
         }
         
-        // If decreasing approved quantity (quantityDifference < 0)
         if (quantityDifference < 0) {
-          const quantityToRevert = Math.abs(quantityDifference);
-          console.log(`[DEBUG] Need to revert ${quantityToRevert} serials back to available`);
+          console.log(`\n  📉 Decreasing approval by ${Math.abs(quantityDifference)} units`);
+          // No stock changes needed when decreasing approval
+          console.log(`  ✅ No stock changes for decreased approval`);
+        }
+
+        // Handle actual stock transfer (reduce from available)
+        if (quantityToTransfer > 0) {
+          console.log(`\n  🔻 TRANSFERRING ${quantityToTransfer} SERIALS TO CENTER`);
           
-          // Get serials to revert (the ones beyond new approved quantity)
-          const serialsToRevert = currentApprovedSerials.slice(newApprovedQuantity);
-          
-          let revertedCount = 0;
-          for (const serialNumber of serialsToRevert) {
+          const serialsToTransfer = newApprovedSerials.slice(0, quantityToTransfer);
+          console.log(`  Serials to transfer: ${serialsToTransfer.join(', ')}`);
+
+          // Check if all serials are available
+          for (const serialNumber of serialsToTransfer) {
             const serial = outletStock.serialNumbers.find(
               sn => sn.serialNumber === serialNumber
             );
 
-            if (serial && serial.status === "in_transit") {
-              serial.status = "available";
-              serial.currentLocation = stockRequest.warehouse;
-
-              // Remove the transfer history entry
-              if (serial.transferHistory.length > 0) {
-                const lastTransfer = serial.transferHistory[serial.transferHistory.length - 1];
-                if (lastTransfer.status === "in_transit") {
-                  serial.transferHistory.pop();
-                }
-              }
-
-              revertedCount++;
-              console.log(`[DEBUG] Reverted serial ${serialNumber} back to available`);
+            if (!serial || serial.status !== "available") {
+              await session.abortTransaction();
+              session.endSession();
+              return res.status(400).json({
+                success: false,
+                message: `Serial number ${serialNumber} is not available in outlet stock for product "${productDoc?.productTitle}"`,
+              });
             }
           }
-          
-          if (revertedCount > 0) {
-            outletStock.availableQuantity += revertedCount;
-            outletStock.inTransitQuantity -= revertedCount;
-            console.log(`[DEBUG] Updated outlet - Available: +${revertedCount}, InTransit: -${revertedCount}`);
-          }
-        }
 
-        // Now transfer the received quantity
-        if (quantityToTransfer > 0) {
-          const serialsToTransfer = newApprovedSerials.slice(0, quantityToTransfer);
-          console.log(`[DEBUG] Transferring ${serialsToTransfer.length} serials: ${serialsToTransfer.join(', ')}`);
-
+          // Reduce stock from outlet available
           let transferredCount = 0;
           for (const serialNumber of serialsToTransfer) {
             const serial = outletStock.serialNumbers.find(
               sn => sn.serialNumber === serialNumber
             );
 
-            if (serial && serial.status === "in_transit") {
+            if (serial && serial.status === "available") {
               serial.status = "transferred";
               serial.currentLocation = stockRequest.center;
 
-              // Update the last transfer history entry
-              if (serial.transferHistory.length > 0) {
-                const lastTransfer = serial.transferHistory[serial.transferHistory.length - 1];
-                if (lastTransfer) {
-                  lastTransfer.status = "completed";
-                  lastTransfer.completedAt = new Date();
-                }
-              }
+              serial.transferHistory.push({
+                fromCenter: stockRequest.warehouse,
+                toCenter: stockRequest.center,
+                transferDate: new Date(),
+                transferType: "outlet_to_center",
+                status: "completed",
+                completedAt: new Date(),
+                transferredBy: userId,
+                referenceId: stockRequest._id,
+                remark: "Incomplete stock request completion"
+              });
 
               transferredCount++;
-              console.log(`[DEBUG] Marked serial ${serialNumber} as transferred`);
+              console.log(`    ✅ Transferred serial ${serialNumber}`);
             }
           }
 
           if (transferredCount > 0) {
-            outletStock.inTransitQuantity -= transferredCount;
+            outletStock.availableQuantity -= transferredCount;
             outletStock.totalQuantity -= transferredCount;
-
-            // Add to center stock
-            await CenterStock.updateStock(
-              stockRequest.center,
-              receipt.productId,
-              transferredCount,
-              serialsToTransfer,
-              stockRequest.warehouse,
-              "inbound_transfer"
-            );
-
-            console.log(`[DEBUG] Transferred ${transferredCount} serials to center`);
+            console.log(`\n  AFTER OUTLET UPDATE:`);
+            console.log(`    Available Quantity: ${outletStock.availableQuantity} (decreased by ${transferredCount})`);
+            console.log(`    Total Quantity: ${outletStock.totalQuantity} (decreased by ${transferredCount})`);
           }
+
+          // Add to center stock
+          let centerStock = await CenterStock.findOne({
+            center: stockRequest.center,
+            product: receipt.productId,
+          }).session(session);
+
+          if (!centerStock) {
+            centerStock = new CenterStock({
+              center: stockRequest.center,
+              product: receipt.productId,
+              totalQuantity: 0,
+              availableQuantity: 0,
+              consumedQuantity: 0,
+              serialNumbers: []
+            });
+          }
+
+          console.log(`\n  BEFORE CENTER UPDATE:`);
+          console.log(`    Total Quantity: ${centerStock.totalQuantity}`);
+          console.log(`    Available Quantity: ${centerStock.availableQuantity}`);
+
+          // Helper function to get serial details from outlet stock
+          const getSerialDetails = async (serialNumber) => {
+            const outletStockForSerial = await OutletStock.findOne({
+              outlet: stockRequest.warehouse,
+              product: receipt.productId,
+              "serialNumbers.serialNumber": serialNumber
+            }).session(session);
+            
+            if (outletStockForSerial) {
+              const outletSerial = outletStockForSerial.serialNumbers.find(
+                sn => sn.serialNumber === serialNumber
+              );
+              if (outletSerial) {
+                return {
+                  purchaseId: outletSerial.purchaseId,
+                  originalOutlet: outletSerial.currentLocation || stockRequest.warehouse
+                };
+              }
+            }
+            return {
+              purchaseId: new mongoose.Types.ObjectId(),
+              originalOutlet: stockRequest.warehouse
+            };
+          };
+
+          for (const serialNumber of serialsToTransfer) {
+            const existingSerial = centerStock.serialNumbers.find(sn => sn.serialNumber === serialNumber);
+            
+            if (existingSerial) {
+              if (existingSerial.status === "damaged" || existingSerial.status === "damage_pending") {
+                existingSerial.status = "available";
+                existingSerial.currentLocation = stockRequest.center;
+                
+                // Ensure required fields exist on reactivated serial
+                if (!existingSerial.purchaseId || !existingSerial.originalOutlet) {
+                  const details = await getSerialDetails(serialNumber);
+                  if (!existingSerial.purchaseId) existingSerial.purchaseId = details.purchaseId;
+                  if (!existingSerial.originalOutlet) existingSerial.originalOutlet = details.originalOutlet;
+                }
+                
+                centerStock.availableQuantity += 1;
+                console.log(`    ✅ Reactivated damaged serial ${serialNumber} in center`);
+              }
+            } else {
+              const details = await getSerialDetails(serialNumber);
+              
+              centerStock.serialNumbers.push({
+                serialNumber: serialNumber,
+                purchaseId: details.purchaseId,
+                originalOutlet: details.originalOutlet,
+                status: "available",
+                currentLocation: stockRequest.center,
+                transferHistory: [{
+                  fromCenter: stockRequest.warehouse,
+                  toCenter: stockRequest.center,
+                  transferDate: new Date(),
+                  transferType: "inbound_transfer",
+                  remark: "Incomplete stock request completion",
+                  referenceId: stockRequest._id,
+                  transferredBy: userId
+                }]
+              });
+              centerStock.totalQuantity += 1;
+              centerStock.availableQuantity += 1;
+              console.log(`    ✅ Added new serial ${serialNumber} to center`);
+            }
+          }
+
+          console.log(`\n  AFTER CENTER UPDATE:`);
+          console.log(`    Total Quantity: ${centerStock.totalQuantity}`);
+          console.log(`    Available Quantity: ${centerStock.availableQuantity}`);
+          
+          await centerStock.save({ session });
+          console.log(`  💾 Center stock saved successfully`);
 
           productItem.transferredSerials = serialsToTransfer;
         }
 
       } else {
-        // Handle non-serialized products
-        console.log(`[DEBUG] Processing non-serialized product`);
+        // ============================================
+        // NON-SERIALIZED PRODUCTS HANDLING
+        // ============================================
+        console.log(`\n  📦 NON-SERIALIZED PRODUCT HANDLING`);
         
-        // If increasing approved quantity
+        // Handle quantity difference (increase or decrease in approval)
         if (quantityDifference > 0) {
-          console.log(`[DEBUG] Need to mark ${quantityDifference} additional units as in_transit`);
-          
-          // Check availability
+          console.log(`\n  📈 Increasing approval by ${quantityDifference} units`);
+          // Check if enough available stock
           if (outletStock.availableQuantity < quantityDifference) {
+            await session.abortTransaction();
+            session.endSession();
             return res.status(400).json({
               success: false,
-              message: `Insufficient stock in outlet. Available: ${outletStock.availableQuantity}, Needed: ${quantityDifference}`,
+              message: `Insufficient available stock for product "${productDoc?.productTitle}". Available: ${outletStock.availableQuantity}, Needed: ${quantityDifference}`,
+            });
+          }
+          console.log(`  ✅ Sufficient stock available for approval increase`);
+        }
+        
+        if (quantityDifference < 0) {
+          console.log(`\n  📉 Decreasing approval by ${Math.abs(quantityDifference)} units`);
+          // No stock changes needed when decreasing approval
+          console.log(`  ✅ No stock changes for decreased approval`);
+        }
+
+        // Handle actual stock transfer (reduce from available)
+        if (quantityToTransfer > 0) {
+          console.log(`\n  🔻 TRANSFERRING ${quantityToTransfer} UNITS TO CENTER`);
+          
+          // Check if enough available stock
+          if (outletStock.availableQuantity < quantityToTransfer) {
+            await session.abortTransaction();
+            session.endSession();
+            return res.status(400).json({
+              success: false,
+              message: `Insufficient available stock for transfer for product "${productDoc?.productTitle}". Available: ${outletStock.availableQuantity}, Required: ${quantityToTransfer}`,
             });
           }
           
-          outletStock.availableQuantity -= quantityDifference;
-          outletStock.inTransitQuantity += quantityDifference;
-          console.log(`[DEBUG] Updated outlet - Available: -${quantityDifference}, InTransit: +${quantityDifference}`);
-        }
-        
-        // If decreasing approved quantity
-        if (quantityDifference < 0) {
-          const quantityToRevert = Math.abs(quantityDifference);
-          console.log(`[DEBUG] Need to revert ${quantityToRevert} units back to available`);
-          
-          outletStock.availableQuantity += quantityToRevert;
-          outletStock.inTransitQuantity -= quantityToRevert;
-          console.log(`[DEBUG] Updated outlet - Available: +${quantityToRevert}, InTransit: -${quantityToRevert}`);
-        }
-
-        // Transfer the received quantity
-        if (quantityToTransfer > 0) {
-          console.log(`[DEBUG] Transferring ${quantityToTransfer} units to center`);
-          
-          outletStock.inTransitQuantity -= quantityToTransfer;
+          // Reduce from outlet available
+          outletStock.availableQuantity -= quantityToTransfer;
           outletStock.totalQuantity -= quantityToTransfer;
+          
+          console.log(`  AFTER OUTLET UPDATE:`);
+          console.log(`    Available Quantity: ${outletStock.availableQuantity} (decreased by ${quantityToTransfer})`);
+          console.log(`    Total Quantity: ${outletStock.totalQuantity} (decreased by ${quantityToTransfer})`);
 
           // Add to center stock
-          await CenterStock.updateStock(
-            stockRequest.center,
-            receipt.productId,
-            quantityToTransfer,
-            [],
-            stockRequest.warehouse,
-            "inbound_transfer"
-          );
+          let centerStock = await CenterStock.findOne({
+            center: stockRequest.center,
+            product: receipt.productId,
+          }).session(session);
+
+          if (!centerStock) {
+            centerStock = new CenterStock({
+              center: stockRequest.center,
+              product: receipt.productId,
+              totalQuantity: 0,
+              availableQuantity: 0,
+              consumedQuantity: 0,
+              serialNumbers: []
+            });
+          }
+
+          console.log(`\n  BEFORE CENTER UPDATE:`);
+          console.log(`    Total Quantity: ${centerStock.totalQuantity}`);
+          console.log(`    Available Quantity: ${centerStock.availableQuantity}`);
+
+          centerStock.totalQuantity += quantityToTransfer;
+          centerStock.availableQuantity += quantityToTransfer;
+
+          console.log(`\n  AFTER CENTER UPDATE:`);
+          console.log(`    Total Quantity: ${centerStock.totalQuantity} (added ${quantityToTransfer})`);
+          console.log(`    Available Quantity: ${centerStock.availableQuantity} (added ${quantityToTransfer})`);
           
-          console.log(`[DEBUG] Added ${quantityToTransfer} units to center stock`);
+          await centerStock.save({ session });
+          console.log(`  💾 Center stock saved successfully`);
         }
       }
 
-      await outletStock.save();
-      console.log(`[DEBUG] Outlet stock after - Available: ${outletStock.availableQuantity}, InTransit: ${outletStock.inTransitQuantity}, Total: ${outletStock.totalQuantity}`);
+      // Final safety checks
+      if (outletStock.availableQuantity < 0) {
+        await session.abortTransaction();
+        session.endSession();
+        return res.status(400).json({
+          success: false,
+          message: `Stock calculation error: availableQuantity would become negative (${outletStock.availableQuantity}) for product "${productDoc?.productTitle}"`,
+        });
+      }
+      
+      if (outletStock.totalQuantity < 0) {
+        await session.abortTransaction();
+        session.endSession();
+        return res.status(400).json({
+          success: false,
+          message: `Stock calculation error: totalQuantity would become negative (${outletStock.totalQuantity}) for product "${productDoc?.productTitle}"`,
+        });
+      }
 
-      // Update product item
+      await outletStock.save({ session });
+      console.log(`  💾 Outlet stock saved successfully`);
+
+      // Update product item in stock request
       productItem.receivedQuantity = quantityToTransfer;
       productItem.receivedRemark = receipt.receivedRemark || "";
       
@@ -6177,14 +6422,11 @@ export const completeIncompleteRequest = async (req, res) => {
           productItem.approvedSerials = approval.approvedSerials || [];
         }
       }
+      
+      console.log(`\n✅ Product ${productDoc?.productTitle || receipt.productId} processed successfully`);
+      console.log(`   Stock OUT: Outlet (-${quantityToTransfer} from available)`);
+      console.log(`   Stock IN: Center (+${quantityToTransfer} to available)`);
     }
-
-    // IMPORTANT: Still update 0 quantity products in the stock request document
-    // Get all product IDs from approvals/receipts
-    const allProductIds = [
-      ...(productApprovals || []).map(p => p.productId),
-      ...(productReceipts || []).map(p => p.productId)
-    ];
 
     // Update stock request with all approvals (including 0 quantity)
     if (productApprovals && productApprovals.length > 0) {
@@ -6199,7 +6441,6 @@ export const completeIncompleteRequest = async (req, res) => {
             approvedQuantity: approval.approvedQuantity,
             approvedRemark: approval.approvedRemark || "",
             approvedSerials: approval.approvedSerials || [],
-            // For 0 quantity products, also update received quantity if it's 0
             receivedQuantity: approval.approvedQuantity === 0 ? 0 : productItem.receivedQuantity,
             receivedRemark: approval.approvedQuantity === 0 ? (approval.approvedRemark || "") : productItem.receivedRemark
           };
@@ -6208,7 +6449,6 @@ export const completeIncompleteRequest = async (req, res) => {
       });
     }
 
-    // Also update received quantities for 0 quantity products from productReceipts
     if (productReceipts && productReceipts.length > 0) {
       stockRequest.products = stockRequest.products.map((productItem) => {
         const receipt = productReceipts.find(
@@ -6237,9 +6477,17 @@ export const completeIncompleteRequest = async (req, res) => {
     };
     stockRequest.updatedBy = userId;
 
-    const updatedRequest = await stockRequest.save();
+    await stockRequest.save({ session });
+    console.log(`\n✅ Stock request status updated to Completed`);
 
-    const populatedRequest = await StockRequest.findById(updatedRequest._id)
+    // Commit all changes
+    console.log(`\n💾 COMMITTING TRANSACTION...`);
+    await session.commitTransaction();
+    session.endSession();
+    console.log(`✅ TRANSACTION COMMITTED SUCCESSFULLY`);
+    console.log("========== COMPLETE INCOMPLETE REQUEST FINISHED ==========\n");
+
+    const populatedRequest = await StockRequest.findById(stockRequest._id)
       .populate("warehouse", "_id centerName centerCode centerType")
       .populate("center", "_id centerName centerCode centerType")
       .populate("products.product", "_id productTitle productCode productImage")
@@ -6251,12 +6499,18 @@ export const completeIncompleteRequest = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      message:
-        "Incomplete stock request completed successfully and stock transferred to center",
+      message: "Incomplete stock request completed successfully - Stock reduced from Outlet available stock and added to Center",
       data: populatedRequest,
     });
+
   } catch (error) {
-    console.error("Error completing incomplete stock request:", error);
+    await session.abortTransaction();
+    session.endSession();
+    
+    console.error(`\n❌ ERROR OCCURRED: ${error.message}`);
+    console.error(`Stack trace: ${error.stack}`);
+    console.log(`🔄 TRANSACTION ROLLED BACK - No changes were saved`);
+    console.log("========== COMPLETE INCOMPLETE REQUEST FAILED ==========\n");
 
     if (error.name === "CastError") {
       return res.status(400).json({
@@ -6282,76 +6536,83 @@ export const completeIncompleteRequest = async (req, res) => {
       error.message.includes("Received quantity") ||
       error.message.includes("Product ID") ||
       error.message.includes("exceed") ||
-      error.message.includes("Cannot read properties of undefined")
+      error.message.includes("available")
     ) {
       return res.status(400).json({
         success: false,
-        message: "Validation failed",
-        error: error.message,
+        message: error.message,
       });
     }
 
     res.status(500).json({
       success: false,
-      message: "Error completing incomplete stock request",
-      error:
-        process.env.NODE_ENV === "development"
-          ? error.message
-          : "Internal server error",
+      message: "Error completing incomplete stock request. All changes have been rolled back.",
+      error: process.env.NODE_ENV === "development" ? error.message : "Internal server error",
     });
   }
 };
-
-
 /////************ resolve change approved qty and complete request issue */
-
 export const completeStockRequest = async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+  
   try {
+    console.log("========== COMPLETE STOCK REQUEST STARTED ==========");
+    
     const { hasAccess, permissions, userCenter } = checkStockRequestPermissions(
       req,
       ["complete_indent", "manage_indent"]
     );
 
     if (!hasAccess) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(403).json({
         success: false,
-        message:
-          "Access denied. complete_indent or manage_indent permission required.",
+        message: "Access denied. complete_indent or manage_indent permission required.",
       });
     }
 
     const { id } = req.params;
     const { productReceipts, receivedRemark } = req.body;
 
-    const stockRequest = await StockRequest.findById(id);
+    console.log(`Processing stock request ID: ${id}`);
+    console.log(`Product receipts: ${JSON.stringify(productReceipts, null, 2)}`);
+
+    const stockRequest = await StockRequest.findById(id).session(session);
     if (!stockRequest) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(404).json({
         success: false,
         message: "Stock request not found",
       });
     }
 
+    console.log(`Stock request found - Status: ${stockRequest.status}, Center: ${stockRequest.center}, Warehouse: ${stockRequest.warehouse}`);
+
     if (!checkCenterAccess(stockRequest, userCenter, permissions)) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(403).json({
         success: false,
-        message:
-          "Access denied. You can only complete stock requests from your own center.",
+        message: "Access denied. You can only complete stock requests from your own center.",
       });
     }
 
     const userId = req.user?.id;
     if (!userId) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(400).json({
         success: false,
         message: "User authentication required",
       });
     }
 
-    if (
-      !productReceipts ||
-      !Array.isArray(productReceipts) ||
-      productReceipts.length === 0
-    ) {
+    if (!productReceipts || !Array.isArray(productReceipts) || productReceipts.length === 0) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(400).json({
         success: false,
         message: "Product receipts are required",
@@ -6363,46 +6624,56 @@ export const completeStockRequest = async (req, res) => {
     const OutletStock = mongoose.model("OutletStock");
     const CenterStock = mongoose.model("CenterStock");
 
-    // Validate product receipts
+    // ============================================
+    // VALIDATION PHASE - NO DATABASE CHANGES YET
+    // ============================================
+    console.log("\n========== VALIDATION PHASE ==========");
+    
     for (const receipt of productReceipts) {
+      console.log(`\nValidating product: ${receipt.productId}`);
+      
       if (!receipt.productId) {
+        await session.abortTransaction();
+        session.endSession();
         return res.status(400).json({
           success: false,
           message: "Product ID is required for each product receipt",
         });
       }
 
-      if (
-        receipt.receivedQuantity === undefined ||
-        receipt.receivedQuantity === null
-      ) {
+      if (receipt.receivedQuantity === undefined || receipt.receivedQuantity === null) {
+        await session.abortTransaction();
+        session.endSession();
         return res.status(400).json({
           success: false,
-          message: `Received quantity is required for product ${receipt.productId}`,
+          message: `Received quantity is required for product ID ${receipt.productId}`,
         });
       }
 
-      if (
-        typeof receipt.receivedQuantity !== "number" ||
-        isNaN(receipt.receivedQuantity)
-      ) {
+      if (typeof receipt.receivedQuantity !== "number" || isNaN(receipt.receivedQuantity)) {
+        await session.abortTransaction();
+        session.endSession();
         return res.status(400).json({
           success: false,
-          message: `Received quantity must be a valid number for product ${receipt.productId}`,
+          message: `Received quantity must be a valid number for product ID ${receipt.productId}`,
         });
       }
 
       if (receipt.receivedQuantity < 0) {
+        await session.abortTransaction();
+        session.endSession();
         return res.status(400).json({
           success: false,
-          message: `Received quantity cannot be negative for product ${receipt.productId}`,
+          message: `Received quantity cannot be negative for product ID ${receipt.productId}`,
         });
       }
 
       if (!Number.isInteger(receipt.receivedQuantity)) {
+        await session.abortTransaction();
+        session.endSession();
         return res.status(400).json({
           success: false,
-          message: `Received quantity must be an integer for product ${receipt.productId}`,
+          message: `Received quantity must be an integer for product ID ${receipt.productId}`,
         });
       }
 
@@ -6411,21 +6682,29 @@ export const completeStockRequest = async (req, res) => {
       );
 
       if (!productItem) {
+        await session.abortTransaction();
+        session.endSession();
         return res.status(400).json({
           success: false,
-          message: `Product ${receipt.productId} not found in stock request`,
+          message: `Product with ID ${receipt.productId} not found in stock request`,
         });
       }
+
+      console.log(`  Approved quantity: ${productItem.approvedQuantity}, Received: ${receipt.receivedQuantity}`);
 
       if (receipt.receivedQuantity > productItem.approvedQuantity) {
+        const productDoc = await Product.findById(receipt.productId).session(session);
+        await session.abortTransaction();
+        session.endSession();
         return res.status(400).json({
           success: false,
-          message: `Received quantity (${receipt.receivedQuantity}) cannot exceed approved quantity (${productItem.approvedQuantity}) for product ${receipt.productId}`,
+          message: `Received quantity (${receipt.receivedQuantity}) cannot exceed approved quantity (${productItem.approvedQuantity}) for product "${productDoc?.productTitle || receipt.productId}"`,
         });
       }
 
-      const productDoc = await Product.findById(receipt.productId);
+      const productDoc = await Product.findById(receipt.productId).session(session);
       const tracksSerialNumbers = productDoc?.trackSerialNumber === "Yes";
+      console.log(`  Tracks serial numbers: ${tracksSerialNumbers}`);
 
       if (tracksSerialNumbers) {
         const receivedSerials = receipt.receivedSerials || [];
@@ -6434,6 +6713,8 @@ export const completeStockRequest = async (req, res) => {
           if (receivedSerials.length > 0) {
             const uniqueSerials = new Set(receivedSerials);
             if (uniqueSerials.size !== receivedSerials.length) {
+              await session.abortTransaction();
+              session.endSession();
               return res.status(400).json({
                 success: false,
                 message: `Duplicate serial numbers found for product ${productDoc.productTitle}`,
@@ -6442,6 +6723,8 @@ export const completeStockRequest = async (req, res) => {
           }
         } else {
           if (receivedSerials.length > 0) {
+            await session.abortTransaction();
+            session.endSession();
             return res.status(400).json({
               success: false,
               message: `Received serial numbers should not be provided when received quantity is zero for product ${productDoc.productTitle}`,
@@ -6450,6 +6733,8 @@ export const completeStockRequest = async (req, res) => {
         }
       } else {
         if (receipt.receivedSerials && receipt.receivedSerials.length > 0) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
             message: `Received serial numbers should not be provided for product ${productDoc.productTitle} as it does not track serial numbers`,
@@ -6458,31 +6743,48 @@ export const completeStockRequest = async (req, res) => {
       }
     }
 
-    // Process stock receipt and transfer to center
+    // ============================================
+    // PROCESSING PHASE - DIRECTLY REDUCE FROM AVAILABLE
+    // ============================================
+    console.log("\n========== PROCESSING PHASE - STOCK MOVEMENT ==========");
+    
     for (const receipt of productReceipts) {
+      console.log(`\n========== Processing Product: ${receipt.productId} ==========`);
+      
       const productItem = stockRequest.products.find(
         (p) => p.product.toString() === receipt.productId.toString()
       );
 
       if (!productItem) {
+        await session.abortTransaction();
+        session.endSession();
         return res.status(400).json({
           success: false,
-          message: `Product ${receipt.productId} not found in stock request`,
+          message: `Product with ID ${receipt.productId} not found in stock request`,
         });
       }
 
-      // Get source breakdown from product item
       const sourceBreakdown = productItem.sourceBreakdown || {
         fromReseller: { quantity: 0, serials: [] },
         fromOutlet: { quantity: 0, serials: [] },
         totalApproved: productItem.approvedQuantity || 0
       };
 
+      console.log(`📊 Source Breakdown from approval:`);
+      console.log(`  Total Approved: ${sourceBreakdown.totalApproved}`);
+      console.log(`  From Outlet: ${sourceBreakdown.fromOutlet.quantity} units`);
+      console.log(`  From Reseller: ${sourceBreakdown.fromReseller.quantity} units`);
+      if (sourceBreakdown.fromOutlet.serials?.length > 0) {
+        console.log(`  Outlet Serials: ${sourceBreakdown.fromOutlet.serials.join(', ')}`);
+      }
+      if (sourceBreakdown.fromReseller.serials?.length > 0) {
+        console.log(`  Reseller Serials: ${sourceBreakdown.fromReseller.serials.join(', ')}`);
+      }
+
       const totalApproved = sourceBreakdown.totalApproved || productItem.approvedQuantity || 0;
       const receivedCount = receipt.receivedQuantity;
       
-      // For non-serialized products, handle quantity distribution
-      const productDoc = await Product.findById(receipt.productId);
+      const productDoc = await Product.findById(receipt.productId).session(session);
       const tracksSerialNumbers = productDoc?.trackSerialNumber === "Yes";
       
       let fromResellerReceived = 0;
@@ -6490,236 +6792,291 @@ export const completeStockRequest = async (req, res) => {
       let serialsToTransfer = [];
       
       if (tracksSerialNumbers && productItem.approvedSerials && productItem.approvedSerials.length > 0) {
-        // For serialized products, use the approved serials
         const allSerials = productItem.approvedSerials || [];
         serialsToTransfer = allSerials.slice(0, receivedCount);
         
-        // Calculate distribution based on source breakdown
+        console.log(`  🔢 Serialized Product - All approved serials: ${allSerials.join(', ')}`);
+        console.log(`  🔢 Serials to transfer: ${serialsToTransfer.join(', ')}`);
+        
         if (sourceBreakdown.fromReseller.serials && sourceBreakdown.fromOutlet.serials) {
-          // Count how many serials come from each source
           fromResellerReceived = serialsToTransfer.filter(serial => 
             sourceBreakdown.fromReseller.serials.includes(serial)
           ).length;
           fromOutletReceived = serialsToTransfer.filter(serial => 
             sourceBreakdown.fromOutlet.serials.includes(serial)
           ).length;
+          
+          console.log(`  📍 Based on source breakdown:`);
+          console.log(`     From Reseller serials: ${fromResellerReceived}`);
+          console.log(`     From Outlet serials: ${fromOutletReceived}`);
         } else {
-          // Fallback: proportional distribution
           const resellerRatio = sourceBreakdown.fromReseller.quantity / totalApproved;
           fromResellerReceived = Math.round(receivedCount * resellerRatio);
           fromOutletReceived = receivedCount - fromResellerReceived;
+          console.log(`  📍 Based on ratio calculation (${resellerRatio}):`);
+          console.log(`     From Reseller: ${fromResellerReceived}, From Outlet: ${fromOutletReceived}`);
         }
       } else {
-        // For non-serialized products, use proportional distribution
         const resellerRatio = totalApproved > 0 ? sourceBreakdown.fromReseller.quantity / totalApproved : 0;
         fromResellerReceived = Math.round(receivedCount * resellerRatio);
         fromOutletReceived = receivedCount - fromResellerReceived;
+        console.log(`  📍 Non-serialized - Ratio: ${resellerRatio}`);
+        console.log(`     From Reseller: ${fromResellerReceived}, From Outlet: ${fromOutletReceived}`);
       }
 
-      console.log(`Processing product ${receipt.productId}:`);
-      console.log(`  Total approved: ${totalApproved}`);
-      console.log(`  Received: ${receivedCount}`);
-      console.log(`  From reseller: ${fromResellerReceived} (original: ${sourceBreakdown.fromReseller.quantity})`);
-      console.log(`  From outlet: ${fromOutletReceived} (original: ${sourceBreakdown.fromOutlet.quantity})`);
+      console.log(`\n🎯 FINAL DISTRIBUTION FOR ${productDoc?.productTitle || receipt.productId}:`);
+      console.log(`  📥 Received: ${receivedCount} units`);
+      console.log(`  🏭 From Outlet: ${fromOutletReceived} units`);
+      console.log(`  🏪 From Reseller: ${fromResellerReceived} units`);
 
-      // Handle outlet stock updates
+      // ✅ STEP 1: DIRECTLY REDUCE FROM OUTLET AVAILABLE STOCK
+      console.log(`\n🔻 STEP 1: REDUCING FROM OUTLET AVAILABLE STOCK (${fromOutletReceived} units)...`);
+      
       if (fromOutletReceived > 0) {
         const outletStock = await OutletStock.findOne({
           outlet: stockRequest.warehouse,
           product: receipt.productId,
-        });
+        }).session(session);
+
+        console.log(`  Outlet ID: ${stockRequest.warehouse}`);
+        console.log(`  Outlet Stock Document Found: ${outletStock ? 'YES' : 'NO'}`);
 
         if (!outletStock) {
+          await session.abortTransaction();
+          session.endSession();
           return res.status(400).json({
             success: false,
-            message: `No stock found in outlet for product ${receipt.productId}`,
+            message: `No stock found in outlet for product "${productDoc?.productTitle || receipt.productId}"`,
           });
         }
 
-        console.log(`DEBUG: Outlet stock before - Available: ${outletStock.availableQuantity}, InTransit: ${outletStock.inTransitQuantity}, Total: ${outletStock.totalQuantity}`);
+        console.log(`  BEFORE OUTLET UPDATE:`);
+        console.log(`    Available Quantity: ${outletStock.availableQuantity}`);
+        console.log(`    Total Quantity: ${outletStock.totalQuantity}`);
+
+        // Check if enough available stock
+        if (outletStock.availableQuantity < fromOutletReceived) {
+          await session.abortTransaction();
+          session.endSession();
+          return res.status(400).json({
+            success: false,
+            message: `Insufficient available stock in outlet. Required: ${fromOutletReceived}, Available: ${outletStock.availableQuantity}`,
+          });
+        }
 
         if (tracksSerialNumbers && productItem.approvedSerials && productItem.approvedSerials.length > 0) {
-          // Handle serialized products
           const outletSerials = sourceBreakdown.fromOutlet.serials || [];
           const outletSerialsToTransfer = outletSerials.slice(0, fromOutletReceived);
 
+          console.log(`  🏷️ Processing SERIALIZED outlet stock`);
+          console.log(`  Outlet serials to transfer: ${outletSerialsToTransfer.join(', ')}`);
+
+          let transferredCount = 0;
           for (const serialNumber of outletSerialsToTransfer) {
-            const serial = outletStock.serialNumbers.find(
-              (sn) => sn.serialNumber === serialNumber
-            );
-
-            if (serial && serial.status === "in_transit") {
-              serial.status = "transferred";
-              serial.currentLocation = stockRequest.center;
-
-              const lastTransfer = serial.transferHistory[serial.transferHistory.length - 1];
-              if (lastTransfer) {
-                lastTransfer.status = "completed";
-                lastTransfer.completedAt = new Date();
-              }
+            const serial = outletStock.serialNumbers.find(sn => sn.serialNumber === serialNumber);
+            
+            console.log(`    Checking serial ${serialNumber}: Found = ${serial ? 'YES' : 'NO'}, Status = ${serial?.status || 'N/A'}`);
+            
+            if (!serial || serial.status !== "available") {
+              await session.abortTransaction();
+              session.endSession();
+              return res.status(400).json({
+                success: false,
+                message: `Serial ${serialNumber} is not available in outlet stock for product "${productDoc?.productTitle}". Current status: ${serial?.status || 'not found'}`,
+              });
             }
+
+            // Mark serial as transferred directly (no in_transit)
+            serial.status = "transferred";
+            serial.currentLocation = stockRequest.center;
+            
+            serial.transferHistory.push({
+              fromCenter: stockRequest.warehouse,
+              toCenter: stockRequest.center,
+              transferDate: new Date(),
+              transferType: "outlet_to_center",
+              status: "completed",
+              completedAt: new Date(),
+              transferredBy: userId,
+              referenceId: stockRequest._id
+            });
+            
+            transferredCount++;
           }
 
-          // Update outlet stock quantities
-          outletStock.inTransitQuantity -= fromOutletReceived;
+          outletStock.availableQuantity -= fromOutletReceived;
           outletStock.totalQuantity -= fromOutletReceived;
           
-          console.log(`Marked ${fromOutletReceived} serials from outlet as transferred`);
+          console.log(`  ✅ Successfully transferred ${transferredCount} serials from OUTLET`);
+          console.log(`  AFTER OUTLET UPDATE (Serialized):`);
+          console.log(`    Available Quantity: ${outletStock.availableQuantity} (decreased by ${fromOutletReceived})`);
+          console.log(`    Total Quantity: ${outletStock.totalQuantity} (decreased by ${fromOutletReceived})`);
         } else {
-          // Handle non-serialized products - FIXED
-          // Check if we have enough in-transit quantity
-          if (outletStock.inTransitQuantity >= fromOutletReceived) {
-            outletStock.inTransitQuantity -= fromOutletReceived;
-            outletStock.totalQuantity -= fromOutletReceived;
-            
-            console.log(`Cleared ${fromOutletReceived} non-serialized units from in-transit`);
-          } else {
-            // This shouldn't happen, but handle it gracefully
-            console.warn(`Insufficient in-transit quantity. Has: ${outletStock.inTransitQuantity}, Needs: ${fromOutletReceived}`);
-            
-            // Only clear what's available
-            const clearable = Math.min(fromOutletReceived, outletStock.inTransitQuantity);
-            outletStock.inTransitQuantity -= clearable;
-            outletStock.totalQuantity -= clearable;
-            
-            console.log(`Cleared ${clearable} units (partial)`);
-          }
-        }
-
-        // Handle unused stock from outlet
-        const unusedFromOutlet = sourceBreakdown.fromOutlet.quantity - fromOutletReceived;
-        if (unusedFromOutlet > 0) {
-          console.log(`Unused from outlet: ${unusedFromOutlet} units`);
+          // Non-serialized: directly reduce available quantity
+          console.log(`  📦 Processing NON-SERIALIZED outlet stock`);
           
-          if (tracksSerialNumbers && productItem.approvedSerials && productItem.approvedSerials.length > 0) {
-            // Serialized: revert unused serials
-            const outletSerials = sourceBreakdown.fromOutlet.serials || [];
-            const serialsToRevert = outletSerials.slice(fromOutletReceived);
-            
-            let revertedCount = 0;
-            for (const serialNumber of serialsToRevert) {
-              const serial = outletStock.serialNumbers.find(
-                sn => sn.serialNumber === serialNumber
-              );
-
-              if (serial && serial.status === "in_transit") {
-                serial.status = "available";
-                serial.currentLocation = stockRequest.warehouse;
-
-                // Remove the transfer history entry
-                if (serial.transferHistory.length > 0) {
-                  const lastTransfer = serial.transferHistory[serial.transferHistory.length - 1];
-                  if (lastTransfer.status === "in_transit") {
-                    serial.transferHistory.pop();
-                  }
-                }
-                revertedCount++;
-              }
-            }
-            
-            if (revertedCount > 0) {
-              outletStock.availableQuantity += revertedCount;
-              outletStock.inTransitQuantity -= revertedCount;
-              console.log(`Reverted ${revertedCount} serials back to available`);
-            }
-          } else {
-            // Non-serialized: revert unused quantity
-            // Make sure we don't revert more than what's in transit
-            const revertable = Math.min(unusedFromOutlet, outletStock.inTransitQuantity);
-            if (revertable > 0) {
-              outletStock.availableQuantity += revertable;
-              outletStock.inTransitQuantity -= revertable;
-              console.log(`Reverted ${revertable} non-serialized units back to available`);
-            }
-          }
+          const beforeAvailable = outletStock.availableQuantity;
+          const beforeTotal = outletStock.totalQuantity;
+          
+          outletStock.availableQuantity -= fromOutletReceived;
+          outletStock.totalQuantity -= fromOutletReceived;
+          
+          console.log(`  BEFORE: Available=${beforeAvailable}, Total=${beforeTotal}`);
+          console.log(`  AFTER: Available=${outletStock.availableQuantity} (decreased by ${fromOutletReceived}), Total=${outletStock.totalQuantity} (decreased by ${fromOutletReceived})`);
         }
 
-        console.log(`DEBUG: Outlet stock after - Available: ${outletStock.availableQuantity}, InTransit: ${outletStock.inTransitQuantity}, Total: ${outletStock.totalQuantity}`);
-        await outletStock.save();
+        await outletStock.save({ session });
+        console.log(`  💾 Outlet stock saved successfully`);
+      } else {
+        console.log(`  ⚠️ No stock to reduce from outlet (fromOutletReceived = 0)`);
       }
 
-      // Handle reseller stock (if any)
-      if (fromResellerReceived > 0 && sourceBreakdown.fromReseller.quantity > 0) {
+      // ✅ STEP 2: DIRECTLY REDUCE FROM RESELLER AVAILABLE STOCK
+      console.log(`\n🔻 STEP 2: REDUCING FROM RESELLER AVAILABLE STOCK (${fromResellerReceived} units)...`);
+      
+      if (fromResellerReceived > 0) {
         const resellerId = stockRequest.center?.reseller?._id || stockRequest.center?.reseller;
+        console.log(`  Reseller ID: ${resellerId}`);
+        
         if (resellerId) {
           const resellerStock = await ResellerStock.findOne({
             reseller: resellerId,
             product: receipt.productId,
-          });
+          }).session(session);
+
+          console.log(`  Reseller Stock Document Found: ${resellerStock ? 'YES' : 'NO'}`);
 
           if (resellerStock) {
-            console.log(`Note: ${fromResellerReceived} units from reseller stock have been consumed (cannot be reverted)`);
+            console.log(`  BEFORE RESELLER UPDATE:`);
+            console.log(`    Available Quantity: ${resellerStock.availableQuantity}`);
+            console.log(`    Consumed Quantity: ${resellerStock.consumedQuantity}`);
+            
+            // Check if enough available stock
+            if (resellerStock.availableQuantity < fromResellerReceived) {
+              await session.abortTransaction();
+              session.endSession();
+              return res.status(400).json({
+                success: false,
+                message: `Insufficient available stock in reseller. Required: ${fromResellerReceived}, Available: ${resellerStock.availableQuantity}`,
+              });
+            }
+            
+            if (tracksSerialNumbers && sourceBreakdown.fromReseller.serials && sourceBreakdown.fromReseller.serials.length > 0) {
+              const resellerSerialsToConsume = sourceBreakdown.fromReseller.serials.slice(0, fromResellerReceived);
+              console.log(`  🏷️ Reseller serials to consume: ${resellerSerialsToConsume.join(', ')}`);
+              
+              let consumedCount = 0;
+              for (const serialNumber of resellerSerialsToConsume) {
+                const serial = resellerStock.serialNumbers.find(sn => sn.serialNumber === serialNumber);
+                
+                if (serial && serial.status === "available") {
+                  serial.status = "consumed";
+                  serial.consumedDate = new Date();
+                  serial.consumedBy = userId;
+                  serial.currentLocation = stockRequest.center;
+                  
+                  serial.transferHistory.push({
+                    fromCenter: stockRequest.warehouse,
+                    toCenter: stockRequest.center,
+                    transferDate: new Date(),
+                    transferType: "outbound_transfer",
+                    remark: "Stock request completion",
+                    transferredBy: userId,
+                    referenceId: stockRequest._id
+                  });
+                  
+                  consumedCount++;
+                  console.log(`    ✅ Consumed serial ${serialNumber}`);
+                } else {
+                  console.log(`    ⚠️ Serial ${serialNumber} not found or not available`);
+                }
+              }
+              
+              resellerStock.availableQuantity -= fromResellerReceived;
+              resellerStock.consumedQuantity += fromResellerReceived;
+              console.log(`  ✅ Consumed ${consumedCount} serials from RESELLER`);
+            } else {
+              console.log(`  📦 Processing NON-SERIALIZED reseller stock`);
+              resellerStock.availableQuantity -= fromResellerReceived;
+              resellerStock.consumedQuantity += fromResellerReceived;
+              console.log(`  ✅ Reduced available by ${fromResellerReceived}, increased consumed by ${fromResellerReceived}`);
+            }
+            
+            console.log(`  AFTER RESELLER UPDATE:`);
+            console.log(`    Available Quantity: ${resellerStock.availableQuantity}`);
+            console.log(`    Consumed Quantity: ${resellerStock.consumedQuantity}`);
+            
+            await resellerStock.save({ session });
+            console.log(`  💾 Reseller stock saved successfully`);
+          } else {
+            console.log(`  ⚠️ No reseller stock document found - skipping reduction`);
           }
+        } else {
+          console.log(`  ⚠️ No reseller ID found - skipping reseller stock reduction`);
         }
+      } else {
+        console.log(`  ⚠️ No stock to reduce from reseller (fromResellerReceived = 0)`);
       }
 
-      // Add stock to center
+      // ✅ STEP 3: ADD STOCK TO CENTER
+      console.log(`\n🔺 STEP 3: ADDING STOCK TO CENTER (${receivedCount} units)...`);
+      
       if (receivedCount > 0) {
         let centerStock = await CenterStock.findOne({
           center: stockRequest.center,
           product: receipt.productId,
-        });
+        }).session(session);
+
+        console.log(`  Center ID: ${stockRequest.center}`);
+        console.log(`  Center Stock Document Found: ${centerStock ? 'YES' : 'NO'}`);
 
         if (!centerStock) {
+          console.log(`  📝 Creating new center stock document...`);
           centerStock = new CenterStock({
             center: stockRequest.center,
             product: receipt.productId,
             totalQuantity: 0,
             availableQuantity: 0,
-            inTransitQuantity: 0,
             consumedQuantity: 0,
             serialNumbers: []
           });
         }
 
-        if (tracksSerialNumbers && serialsToTransfer.length > 0) {
-          console.log(`Adding ${serialsToTransfer.length} serials to center stock`);
+        console.log(`  BEFORE CENTER UPDATE:`);
+        console.log(`    Total Quantity: ${centerStock.totalQuantity}`);
+        console.log(`    Available Quantity: ${centerStock.availableQuantity}`);
 
+        if (tracksSerialNumbers && serialsToTransfer.length > 0) {
+          console.log(`  🏷️ Adding SERIALIZED stock to center`);
+          console.log(`  Serials to add: ${serialsToTransfer.join(', ')}`);
+          
           let addedCount = 0;
           let reactivatedCount = 0;
           
           for (const serialNumber of serialsToTransfer) {
-            const existingSerialIndex = centerStock.serialNumbers.findIndex(
-              sn => sn.serialNumber === serialNumber
-            );
-
-            if (existingSerialIndex !== -1) {
-              const existingSerial = centerStock.serialNumbers[existingSerialIndex];
+            const existingSerial = centerStock.serialNumbers.find(sn => sn.serialNumber === serialNumber);
+            
+            if (existingSerial) {
+              console.log(`    Serial ${serialNumber} already exists in center - Status: ${existingSerial.status}`);
               
               if (existingSerial.status === "damaged" || existingSerial.status === "damage_pending") {
                 existingSerial.status = "available";
                 existingSerial.currentLocation = stockRequest.center;
-                
-                existingSerial.transferHistory.push({
-                  fromCenter: stockRequest.warehouse,
-                  toCenter: stockRequest.center,
-                  transferDate: new Date(),
-                  transferType: "inbound_transfer",
-                  remark: "Stock request completion - reactivated damaged stock",
-                  referenceId: stockRequest._id,
-                  transferredBy: userId
-                });
-                
-                reactivatedCount++;
                 centerStock.availableQuantity += 1;
-                console.log(`Reactivated damaged serial ${serialNumber} in center stock`);
-              } else if (existingSerial.status === "available") {
-                console.log(`Serial ${serialNumber} already available in center stock`);
+                reactivatedCount++;
+                console.log(`    ✅ Reactivated damaged serial ${serialNumber}`);
               }
             } else {
-              // Get purchaseId for this serial
-              let purchaseId = new mongoose.Types.ObjectId();
-
+              // Get purchaseId from outlet stock if available
+              let purchaseId = null;
               const outletStock = await OutletStock.findOne({
                 outlet: stockRequest.warehouse,
                 product: receipt.productId,
                 "serialNumbers.serialNumber": serialNumber
-              });
+              }).session(session);
               
               if (outletStock) {
-                const outletSerial = outletStock.serialNumbers.find(
-                  sn => sn.serialNumber === serialNumber
-                );
+                const outletSerial = outletStock.serialNumbers.find(sn => sn.serialNumber === serialNumber);
                 if (outletSerial && outletSerial.purchaseId) {
                   purchaseId = outletSerial.purchaseId;
                 }
@@ -6742,34 +7099,52 @@ export const completeStockRequest = async (req, res) => {
                 }]
               });
               
-              addedCount++;
               centerStock.totalQuantity += 1;
               centerStock.availableQuantity += 1;
-              console.log(`Added new serial ${serialNumber} to center stock`);
+              addedCount++;
+              console.log(`    ✅ Added new serial ${serialNumber}`);
             }
           }
           
-          console.log(`Added ${addedCount} new serials, reactivated ${reactivatedCount} damaged serials`);
+          console.log(`  📊 Center stock summary:`);
+          console.log(`    New serials added: ${addedCount}`);
+          console.log(`    Damaged serials reactivated: ${reactivatedCount}`);
+          console.log(`    Total Quantity: ${centerStock.totalQuantity}`);
+          console.log(`    Available Quantity: ${centerStock.availableQuantity}`);
         } else {
-          // For non-serialized products
+          console.log(`  📦 Adding NON-SERIALIZED stock to center`);
+          const beforeTotal = centerStock.totalQuantity;
+          const beforeAvailable = centerStock.availableQuantity;
+          
           centerStock.totalQuantity += receivedCount;
           centerStock.availableQuantity += receivedCount;
-          console.log(`Added ${receivedCount} non-serialized units to center stock`);
+          
+          console.log(`    BEFORE: Total=${beforeTotal}, Available=${beforeAvailable}`);
+          console.log(`    AFTER: Total=${centerStock.totalQuantity} (+${receivedCount}), Available=${centerStock.availableQuantity} (+${receivedCount})`);
         }
         
-        await centerStock.save();
+        await centerStock.save({ session });
+        console.log(`  💾 Center stock saved successfully`);
+        console.log(`  ✅ Successfully added ${receivedCount} units to CENTER stock`);
+      } else {
+        console.log(`  ⚠️ No stock to add to center (receivedCount = 0)`);
       }
 
-      // Update product item
+      // Update product item in stock request
       productItem.receivedQuantity = receipt.receivedQuantity;
       productItem.receivedRemark = receipt.receivedRemark || "";
       
       if (tracksSerialNumbers && serialsToTransfer.length > 0) {
         productItem.transferredSerials = serialsToTransfer;
       }
+      
+      console.log(`\n✅ Product ${productDoc?.productTitle || receipt.productId} processed successfully`);
+      console.log(`   Stock OUT: Outlet (-${fromOutletReceived} from available), Reseller (-${fromResellerReceived} from available)`);
+      console.log(`   Stock IN: Center (+${receivedCount} to available)`);
     }
 
     // Update stock request status
+    console.log(`\n📝 Updating stock request status to "Completed"...`);
     stockRequest.status = "Completed";
     stockRequest.receivingInfo = {
       receivedAt: new Date(),
@@ -6782,9 +7157,17 @@ export const completeStockRequest = async (req, res) => {
     };
     stockRequest.updatedBy = userId;
 
-    const updatedRequest = await stockRequest.save();
+    await stockRequest.save({ session });
+    console.log(`✅ Stock request status updated to Completed`);
 
-    const populatedRequest = await StockRequest.findById(updatedRequest._id)
+    // Commit all changes
+    console.log(`\n💾 COMMITTING TRANSACTION...`);
+    await session.commitTransaction();
+    session.endSession();
+    console.log(`✅ TRANSACTION COMMITTED SUCCESSFULLY`);
+    console.log("========== COMPLETE STOCK REQUEST FINISHED ==========\n");
+
+    const populatedRequest = await StockRequest.findById(stockRequest._id)
       .populate("warehouse", "_id centerName centerCode centerType")
       .populate("center", "_id centerName centerCode centerType")
       .populate("products.product", "_id productTitle productCode productImage")
@@ -6795,11 +7178,19 @@ export const completeStockRequest = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      message:
-        "Stock request completed successfully and stock transferred to center",
+      message: "Stock request completed successfully - Stock reduced from Outlet/Reseller available stock and added to Center",
       data: populatedRequest,
     });
+
   } catch (error) {
+    console.error(`\n❌ ERROR OCCURRED: ${error.message}`);
+    console.error(`Stack trace: ${error.stack}`);
+    
+    await session.abortTransaction();
+    session.endSession();
+    console.log(`🔄 TRANSACTION ROLLED BACK - No changes were saved`);
+    console.log("========== COMPLETE STOCK REQUEST FAILED ==========\n");
+    
     console.error("Error completing stock request:", error);
 
     if (
@@ -6807,33 +7198,19 @@ export const completeStockRequest = async (req, res) => {
       error.message.includes("serial numbers not available") ||
       error.message.includes("No serial numbers assigned") ||
       error.message.includes("Received quantity") ||
-      error.message.includes("Product ID") ||
       error.message.includes("exceed approved quantity") ||
-      error.message.includes("Cannot read properties of undefined")
+      error.message.includes("available")
     ) {
       return res.status(400).json({
         success: false,
-        message: "Validation failed",
-        error: error.message,
-      });
-    }
-
-    // Check for the specific inTransitQuantity error
-    if (error.message.includes("Path `inTransitQuantity`")) {
-      return res.status(400).json({
-        success: false,
-        message: "Stock quantity calculation error. Please check stock levels and try again.",
-        error: error.message,
+        message: error.message,
       });
     }
 
     res.status(500).json({
       success: false,
-      message: "Error completing stock request",
-      error:
-        process.env.NODE_ENV === "development"
-          ? error.message
-          : "Internal server error",
+      message: "Error completing stock request. All changes have been rolled back.",
+      error: process.env.NODE_ENV === "development" ? error.message : "Internal server error",
     });
   }
 };
@@ -7027,7 +7404,6 @@ export const updateStockRequestStatus = async (req, res) => {
     });
   }
 };
-
 // export const updateApprovedQuantities = async (req, res) => {
 //   try {
 //     const { hasAccess, permissions, userCenter } = checkStockRequestPermissions(

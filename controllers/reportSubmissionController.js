@@ -1,17 +1,17 @@
 import StockClosing from "../models/ReportSubmission.js";
 import mongoose from "mongoose";
 import User from "../models/User.js";
-
+import Center from "../models/Center.js";
+import Reseller from "../models/Reseller.js";
+import { getMonthsBetweenDates, getCurrentMonthInfo } from "../utils/dateHelper.js";
 const checkStockClosingPermissions = (req, requiredPermissions = []) => {
   const userPermissions = req.user.role?.permissions || [];
   const closingModule = userPermissions.find(
     (perm) => perm.module === "Closing"
   );
-
   if (!closingModule) {
     return { hasAccess: false, permissions: {} };
   }
-
   const permissions = {
     manage_closing_stock_own_center: closingModule.permissions.includes(
       "manage_closing_stock_own_center"
@@ -1226,7 +1226,6 @@ export const updateStockClosingStatus = async (req, res) => {
       "manage_closing_stock_own_center", 
       "manage_closing_stock_all_center"
     ]);
-
     if (!hasAccess) {
       return res.status(403).json({
         success: false,
@@ -1279,7 +1278,6 @@ export const updateStockClosingStatus = async (req, res) => {
         ],
       };
     }
-
     const existingStockClosing = await StockClosing.findOne(filter);
     
     if (!existingStockClosing) {
@@ -1367,5 +1365,192 @@ export const updateStockClosingStatus = async (req, res) => {
   } catch (error) {
     console.error("Update stock closing status error:", error);
     handleControllerError(error, res);
+  }
+};
+
+/**
+ * Get monthly stock closing report submission status
+ * Checks if centers have submitted reports by the 1st of next month
+ * 
+ * @param {Object} req - Request object
+ * @param {Object} res - Response object
+ * 
+ * Query params:
+ * - year: (optional) Year to check, defaults to previous month's year
+ * - month: (optional) Month to check (1-12), defaults to previous month
+ * - centerType: (optional) Filter by "Center" or "Outlet"
+ * - resellerId: (optional) Filter by specific reseller
+ */
+export const getMonthlyStockClosingStatus = async (req, res) => {
+  try {
+    const { year, month, centerType, resellerId } = req.query;
+    
+    // Determine which month to check (default to previous month)
+    let targetDate = new Date();
+    let targetYear, targetMonth;
+    
+    if (year && month) {
+      targetYear = parseInt(year);
+      targetMonth = parseInt(month) - 1;
+      targetDate = new Date(targetYear, targetMonth, 1);
+    } else {
+      // Check previous month by default
+      targetDate.setMonth(targetDate.getMonth() - 1);
+      targetYear = targetDate.getFullYear();
+      targetMonth = targetDate.getMonth();
+    }
+    
+    // Calculate month boundaries
+    const monthStart = new Date(targetYear, targetMonth, 1);
+    monthStart.setHours(0, 0, 0, 0);
+    
+    const monthEnd = new Date(targetYear, targetMonth + 1, 0);
+    monthEnd.setHours(23, 59, 59, 999);
+    
+    const lastDayOfMonth = new Date(targetYear, targetMonth + 1, 0);
+    lastDayOfMonth.setHours(23, 59, 59, 999);
+    
+    const today = new Date();
+    
+    // Check if deadline has passed (1st of next month)
+    const firstDayOfNextMonth = new Date(targetYear, targetMonth + 1, 1);
+    firstDayOfNextMonth.setHours(0, 0, 0, 0);
+    const isDeadlinePassed = today >= firstDayOfNextMonth;
+    
+    // Build center filter
+    let centerFilter = {};
+    if (centerType) {
+      centerFilter.centerType = centerType;
+    }
+    if (resellerId && mongoose.Types.ObjectId.isValid(resellerId)) {
+      centerFilter.reseller = resellerId;
+    }
+    
+    // Get all centers
+    const centers = await Center.find(centerFilter)
+      .populate('reseller', 'businessName name email mobile')
+      .lean();
+    
+    if (centers.length === 0) {
+      return res.status(200).json({
+        success: true,
+        message: "No centers found",
+        data: {
+          year: targetYear,
+          month: targetMonth + 1,
+          monthName: targetDate.toLocaleString('default', { month: 'long' }),
+          isDeadlinePassed: isDeadlinePassed,
+          summary: {
+            totalCenters: 0,
+            submitted: 0,
+            pending: 0,
+            missed: 0,
+            submissionRate: "0%"
+          },
+          centers: []
+        }
+      });
+    }
+    
+    // Get ALL stock closings (no date filter) for these centers
+    const centerIds = centers.map(c => c._id);
+    const allStockClosings = await StockClosing.find({
+      closingCenter: { $in: centerIds },
+      status: { $in: ["Submitted", "Approved"] }
+    })
+    .populate('createdBy', 'fullName email')
+    .sort({ createdAt: -1 })
+    .lean();
+    
+    console.log(`Total stock closings found for all centers: ${allStockClosings.length}`);
+    
+    // Create a map of center-wise submissions (any report counts)
+    const submissionsMap = new Map();
+    allStockClosings.forEach(closing => {
+      const centerId = closing.closingCenter?.toString();
+      if (centerId && !submissionsMap.has(centerId)) {
+        submissionsMap.set(centerId, closing);
+      }
+    });
+    
+    console.log(`Centers with any report submitted: ${submissionsMap.size}`);
+    
+    // Prepare response data for each center
+    let submittedCount = 0;
+    const centersData = [];
+    
+    for (const center of centers) {
+      const submission = submissionsMap.get(center._id.toString());
+      const hasSubmitted = !!submission;
+      
+      if (hasSubmitted) {
+        submittedCount++;
+      }
+      
+      // SIMPLE LOGIC: If any report exists -> submitted, else missed/pending
+      let submissionStatus = "pending";
+      let remarks = "";
+      
+      if (hasSubmitted) {
+        submissionStatus = "submitted";
+        const submittedDate = new Date(submission.createdAt);
+        remarks = `✅ Report submitted on ${submittedDate.toLocaleDateString()}`;
+      } else if (isDeadlinePassed) {
+        submissionStatus = "missed";
+        remarks = "❌ No report submitted";
+      } else {
+        submissionStatus = "pending";
+        remarks = "⏳ Awaiting submission";
+      }
+      
+      centersData.push({
+        centerId: center._id,
+        centerName: center.centerName,
+        centerCode: center.centerCode,
+        centerType: center.centerType,
+        reseller: center.reseller || null,
+        submissionStatus: submissionStatus, // "submitted", "pending", or "missed"
+        submittedOn: submission ? submission.createdAt : null,
+        submittedBy: submission ? submission.createdBy : null,
+        reportId: submission ? submission._id : null,
+        reportDate: submission ? submission.date : null,
+        remarks: remarks,
+        lastDateToSubmit: lastDayOfMonth
+      });
+    }
+    
+    // Calculate submission rate
+    const submissionRate = submittedCount === 0 ? "0" : ((submittedCount / centers.length) * 100).toFixed(2);
+    
+    res.status(200).json({
+      success: true,
+      message: `Stock closing report status for ${targetDate.toLocaleString('default', { month: 'long' })} ${targetYear}`,
+      data: {
+        year: targetYear,
+        month: targetMonth + 1,
+        monthName: targetDate.toLocaleString('default', { month: 'long' }),
+        monthStart: monthStart,
+        monthEnd: monthEnd,
+        lastSubmissionDate: lastDayOfMonth,
+        isDeadlinePassed: isDeadlinePassed,
+        checkDate: today,
+        summary: {
+          totalCenters: centers.length,
+          submitted: submittedCount,
+          pending: centers.length - submittedCount,
+          missed: isDeadlinePassed ? (centers.length - submittedCount) : 0,
+          submissionRate: submissionRate + "%"
+        },
+        centers: centersData
+      }
+    });
+    
+  } catch (error) {
+    console.error("Error getting monthly stock closing status:", error);
+    res.status(500).json({
+      success: false,
+      message: "Internal server error",
+      error: error.message
+    });
   }
 };

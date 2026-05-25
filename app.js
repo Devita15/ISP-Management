@@ -38,17 +38,27 @@ import testingRoutes from './routes/testingMaterialRoutes.js';
 import invoiceRoutes from './routes/invoiceRoutes.js';
 import resellerQtyRoutes from './routes/resellerQtyRoutes.js';
 import centerStockRoutes from './routes/centerStockRoutes.js';
+import { swaggerUi, specs } from './config/swagger.js';
 
 import "./models/EntityStockUsage.js";
 dotenv.config();
 connectDB();
 
 const app = express();
+app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(specs, {
+  explorer: true,
+  customCss: '.swagger-ui .topbar { display: none }',
+  customSiteTitle: "API Documentation"
+}));
 
+app.get('/api-docs.json', (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.send(specs);
+});
 app.use(express.json());
 app.use(
   cors({
-    origin: ["http://localhost:3000", "http://localhost:3001","http://localhost:3002"],
+    origin: ["http://localhost:3000", "http://localhost:3001","http://localhost:3002","http://192.168.1.39:3000"],
     credentials: true,
   })
 );

@@ -16,7 +16,9 @@ const User = require('../models/User')
 const DummyInvoice = require('../models/DummyInvoice')
 const Header = require('../models/HeaderModel')
 const Insurance = require('../models/insuranceModel');
+const Broker = require('../models/Broker');
 const SubdealerOnAccountRef = require('../models/SubdealerOnAccountRef');
+const BrokerLedger = require('../models/BrokerLedger');
 
 /**
  * Generate branch sales report with proper allocation date filtering
@@ -2805,326 +2807,540 @@ exports.generateBookingReport = async (req, res) => {
  * @access Private
  */
 exports.generateQuotationReport = async (req, res) => {
-    try {
+  try {
       const { 
-        branchId, 
-        startDate, 
-        endDate, 
-        status, 
-        createdBy,
-        customerId,
-        format = 'excel' 
+          branchId, 
+          startDate, 
+          endDate, 
+          status, 
+          createdBy,
+          customerId,
+          format = 'excel' 
       } = req.query;
-  
+
+      // ─── Fetch requesting user for branch access control ───────────────────
+      const userId = req.user.id;
+      const user = await User.findById(userId)
+          .select('-otp -otpExpires -emailOtp -emailOtpExpires -password')
+          .populate({ path: 'roles', select: 'name isSuperAdmin permissionsCount' })
+          .populate('branch')
+          .populate({
+              path: 'accessibleBranches',
+              model: 'Branch',
+              select: '_id name address city state pincode phone email is_active'
+          })
+          .lean();
+
+      if (!user) {
+          return res.status(404).json({ success: false, message: 'User not found' });
+      }
+
+      console.log(`User: ${user.name} (${user.email})`);
+      console.log(`User's branch: ${user.branch?.name || 'None'}`);
+      console.log(`Branch Access Type: ${user.branchAccess || 'OWN'}`);
+
+      // ─── Role checks ───────────────────────────────────────────────────────
+      const userRoles = user.roles || [];
+      const roleNames = userRoles.map(r => r.name);
+      const isActualSuperAdmin = roleNames.includes('SUPERADMIN');
+      const isSuperAdminFlag = userRoles.some(r => r.isSuperAdmin === true);
+      const branchAccess = user.branchAccess || 'OWN';
+
+      let hasAllBranchesAccess = false;
+      if (isActualSuperAdmin) {
+          hasAllBranchesAccess = true;
+          console.log('User is SUPERADMIN – all branches');
+      } else if (branchAccess === 'ALL') {
+          hasAllBranchesAccess = true;
+          console.log('User has ALL branch access');
+      } else if (isSuperAdminFlag) {
+          hasAllBranchesAccess = true;
+          console.log('User is ADMIN/GM – all branches');
+      } else {
+          console.log('User has restricted branch access');
+      }
+
+      // ─── Available branches for dropdown ───────────────────────────────────
+      let availableBranches = [];
+      if (hasAllBranchesAccess) {
+          availableBranches = await Branch.find({ is_active: true })
+              .select('_id name address city').sort({ name: 1 }).lean();
+      } else if (branchAccess === 'ASSIGNED' && user.accessibleBranches?.length) {
+          availableBranches = user.accessibleBranches
+              .map(b => ({ _id: b._id, name: b.name, address: b.address, city: b.city }))
+              .sort((a, b) => a.name.localeCompare(b.name));
+      } else if (user.branch) {
+          availableBranches = [{ _id: user.branch._id, name: user.branch.name, address: user.branch.address, city: user.branch.city }];
+      }
+
+      // Add "All Branches" option if multiple branches available
+      const showAllBranchesOption = availableBranches.length > 1;
+      if (showAllBranchesOption) {
+          availableBranches.unshift({ _id: 'all', name: 'All Branches', address: '', city: '' });
+      }
+
       // Build filter conditions
       const filter = {};
-  
-      // Branch filter through userDetails.branch
-      if (branchId) {
-        filter['userDetails.branch._id'] = new mongoose.Types.ObjectId(branchId);
+
+      // ─── Branch filter with access control ─────────────────────────────────
+      if (!hasAllBranchesAccess) {
+          // Restricted access - can only see their own or assigned branches
+          if (branchAccess === 'ASSIGNED' && user.accessibleBranches?.length) {
+              const accessibleBranchIds = user.accessibleBranches.map(b => b._id);
+              
+              if (branchId && branchId !== 'all') {
+                  const reqBranchId = new mongoose.Types.ObjectId(branchId);
+                  const hasAccess = accessibleBranchIds.some(id => id.toString() === reqBranchId.toString());
+                  if (!hasAccess) {
+                      return res.status(403).json({ 
+                          success: false, 
+                          message: 'You do not have access to this branch' 
+                      });
+                  }
+                  filter['userDetails.branch._id'] = reqBranchId;
+              } else if (branchId === 'all') {
+                  // User selected "All Branches" but doesn't have access to all
+                  // So we filter by their accessible branches
+                  filter['userDetails.branch._id'] = { $in: accessibleBranchIds };
+              } else {
+                  // No branchId specified, use their accessible branches
+                  filter['userDetails.branch._id'] = { $in: accessibleBranchIds };
+              }
+          } else {
+              // OWN branch only
+              if (!user.branch?._id) {
+                  return res.status(403).json({ 
+                      success: false, 
+                      message: 'You do not have access to any branch' 
+                  });
+              }
+              if (branchId && branchId !== 'all' && branchId !== user.branch._id.toString()) {
+                  return res.status(403).json({ 
+                      success: false, 
+                      message: 'You do not have access to this branch' 
+                  });
+              }
+              filter['userDetails.branch._id'] = user.branch._id;
+          }
+      } else {
+          // SuperAdmin / ALL access
+          if (branchId && branchId !== 'all') {
+              filter['userDetails.branch._id'] = new mongoose.Types.ObjectId(branchId);
+          }
+          // branchId === 'all' or absent → no branch restriction
       }
-  
+
       // Customer filter
       if (customerId) {
-        filter.customer_id = new mongoose.Types.ObjectId(customerId);
+          filter.customer_id = new mongoose.Types.ObjectId(customerId);
       }
-  
+
       // Date range filter
       if (startDate || endDate) {
-        filter.createdAt = {};
-        if (startDate) {
-          const start = new Date(startDate);
-          start.setHours(0, 0, 0, 0);
-          filter.createdAt.$gte = start;
-        }
-        if (endDate) {
-          const end = new Date(endDate);
-          end.setHours(23, 59, 59, 999);
-          filter.createdAt.$lte = end;
-        }
+          filter.createdAt = {};
+          if (startDate) {
+              const start = new Date(startDate);
+              start.setHours(0, 0, 0, 0);
+              filter.createdAt.$gte = start;
+          }
+          if (endDate) {
+              const end = new Date(endDate);
+              end.setHours(23, 59, 59, 999);
+              filter.createdAt.$lte = end;
+          }
       }
-  
+
       // Additional filters
       if (status) filter.status = status;
       if (createdBy) filter.createdBy = new mongoose.Types.ObjectId(createdBy);
-  
+
       console.log('Quotation filter:', JSON.stringify(filter, null, 2));
-  
+
       // Fetch quotations
-      const quotations = await Quotation.find(filter)
-        .populate('customer_id', 'name mobile1 mobile2 address taluka district panNo aadharNumber occupation')
-        .populate('createdBy', 'name full_name username email mobile branch')
-        .populate('base_model_id', 'model_name series type')
-        .populate({
-          path: 'models.model_id',
-          select: 'model_name series type fuel_type engine_cc color_options'
-        })
-        .sort({ createdAt: -1 })
-        .lean();
-  
+      let quotations = await Quotation.find(filter)
+          .populate('customer_id', 'name mobile1 mobile2 address taluka district panNo aadharNumber occupation')
+          .populate('createdBy', 'name full_name username email mobile branch')
+          .populate('base_model_id', 'model_name series type')
+          .populate({
+              path: 'models.model_id',
+              select: 'model_name series type fuel_type engine_cc color_options'
+          })
+          .sort({ createdAt: -1 })
+          .lean();
+
       console.log(`Found ${quotations.length} quotations`);
-  
+
       if (quotations.length === 0) {
-        return res.status(404).json({
-          success: false,
-          message: 'No quotations found for the specified criteria',
-          filter: filter
-        });
+          // Return empty result with available branches info
+          if (format === 'excel') {
+              return sendEmptyQuotationResult(res, format, { availableBranches, showAllBranchesOption, filter });
+          }
+          return res.status(404).json({
+              success: false,
+              message: 'No quotations found for the specified criteria',
+              filter: filter,
+              availableBranches: availableBranches,
+              hasAllBranchesAccess: hasAllBranchesAccess
+          });
       }
-  
+
       // Generate Excel report
       if (format === 'excel') {
-        const workbook = new ExcelJS.Workbook();
-        const worksheet = workbook.addWorksheet('Quotation Report');
-  
-        // Helper function to get sales person name
-        const getSalesPersonName = (quotation) => {
-          if (quotation.userDetails?.full_name) {
-            return quotation.userDetails.full_name;
-          }
-          if (quotation.createdBy?.name) {
-            return quotation.createdBy.name;
-          }
-          if (quotation.userDetails?.username) {
-            return quotation.userDetails.username;
-          }
-          if (quotation.createdBy?.full_name) {
-            return quotation.createdBy.full_name;
-          }
-          return '';
-        };
-  
-        // Define columns EXACTLY as requested
-        const columns = [
-          { header: 'S.No', key: 'sno', width: 8 },
-          { header: 'Quotation No', key: 'quotationNumber', width: 25 },
-          { header: 'Date', key: 'date', width: 15 },
-          { header: 'Branch', key: 'branch', width: 25 },
-          { header: 'Sales Person', key: 'salesPerson', width: 25 },
-          { header: 'Customer Name', key: 'customerName', width: 25 },
-          { header: 'Mobile 1', key: 'mobile1', width: 15 },
-          { header: 'Mobile 2', key: 'mobile2', width: 15 },
-          { header: 'Address', key: 'address', width: 40 },
-          { header: 'Taluka', key: 'taluka', width: 15 },
-          { header: 'District', key: 'district', width: 15 },
-          { header: 'Finance Needed', key: 'financeNeeded', width: 15 },
-          { header: 'Status sent on WhatsApp', key: 'status', width: 15 },
-          { header: 'Expected Delivery Date', key: 'expectedDelivery', width: 20 },
-          { header: 'Selected Model 1 Name', key: 'selectedModel1Name', width: 30 },
-          { header: 'Selected Model 2 Name', key: 'selectedModel2Name', width: 30 },
-          { header: 'Base Model Name', key: 'baseModelName', width: 30 }
-        ];
-  
-        worksheet.columns = columns;
-  
-        // Add data rows - ONE ROW PER QUOTATION
-        quotations.forEach((quotation, index) => {
-          // Get base model name
-          let baseModelName = '';
+          const workbook = new ExcelJS.Workbook();
           
-          // First try: check base_model_name field
-          if (quotation.base_model_name) {
-            baseModelName = quotation.base_model_name;
+          // Create worksheet name with branch info
+          let wsName = 'Quotation Report';
+          if (branchId && branchId !== 'all' && quotations[0]?.userDetails?.branch?.name) {
+              wsName = `${quotations[0].userDetails.branch.name} Quotations`;
+          } else if (branchId === 'all') {
+              wsName = 'All Branches Quotations';
           }
-          // Second try: check populated base_model_id
-          else if (quotation.base_model_id?.model_name) {
-            baseModelName = quotation.base_model_id.model_name;
-          }
-          // Third try: find base model from models array
-          else {
-            const baseModel = quotation.models?.find(model => model.is_base_model);
-            baseModelName = baseModel?.model_name || '';
-          }
-  
-          // Get selected model names
-          let selectedModel1Name = '';
-          let selectedModel2Name = '';
+          wsName = wsName.substring(0, 31); // Excel sheet name max length
           
-          if (quotation.models && quotation.models.length > 0) {
-            // Get first model
-            if (quotation.models[0]) {
-              selectedModel1Name = quotation.models[0].model_name || '';
-            }
-            // Get second model if exists
-            if (quotation.models[1]) {
-              selectedModel2Name = quotation.models[1].model_name || '';
-            }
+          const worksheet = workbook.addWorksheet(wsName);
+
+          // Helper function to get sales person name
+          const getSalesPersonName = (quotation) => {
+              if (quotation.userDetails?.full_name) {
+                  return quotation.userDetails.full_name;
+              }
+              if (quotation.createdBy?.name) {
+                  return quotation.createdBy.name;
+              }
+              if (quotation.userDetails?.username) {
+                  return quotation.userDetails.username;
+              }
+              if (quotation.createdBy?.full_name) {
+                  return quotation.createdBy.full_name;
+              }
+              return '';
+          };
+
+          // Define columns EXACTLY as requested
+          const columns = [
+              { header: 'S.No', key: 'sno', width: 8 },
+              { header: 'Quotation No', key: 'quotationNumber', width: 25 },
+              { header: 'Date', key: 'date', width: 15 },
+              { header: 'Branch', key: 'branch', width: 25 },
+              { header: 'Sales Person', key: 'salesPerson', width: 25 },
+              { header: 'Customer Name', key: 'customerName', width: 25 },
+              { header: 'Mobile 1', key: 'mobile1', width: 15 },
+              { header: 'Mobile 2', key: 'mobile2', width: 15 },
+              { header: 'Address', key: 'address', width: 40 },
+              { header: 'Taluka', key: 'taluka', width: 15 },
+              { header: 'District', key: 'district', width: 15 },
+              { header: 'Finance Needed', key: 'financeNeeded', width: 15 },
+              { header: 'Status sent on WhatsApp', key: 'status', width: 15 },
+              { header: 'Expected Delivery Date', key: 'expectedDelivery', width: 20 },
+              { header: 'Selected Model 1 Name', key: 'selectedModel1Name', width: 30 },
+              { header: 'Selected Model 2 Name', key: 'selectedModel2Name', width: 30 },
+              { header: 'Base Model Name', key: 'baseModelName', width: 30 }
+          ];
+
+          worksheet.columns = columns;
+
+          // Add summary info rows before data (optional)
+          if (branchId === 'all') {
+              worksheet.addRow(['Report Type: All Branches']).getCell(1).font = { bold: true };
+              worksheet.addRow([`Total Quotations: ${quotations.length}`]);
+              worksheet.addRow([]); // Empty row as separator
           }
-  
-          // Get sales person name using helper function
-          const salesPersonName = getSalesPersonName(quotation);
-          
-          // Format the row data EXACTLY as requested
-          const rowData = {
-            sno: index + 1,
-            quotationNumber: quotation.quotation_number || '',
-            date: quotation.date ? moment(quotation.date).format('DD/MM/YYYY') : '',
-            branch: quotation.userDetails?.branch?.name || '',
-            salesPerson: salesPersonName,
-            customerName: quotation.customerDetails?.name || '',
-            mobile1: quotation.customerDetails?.mobile1 || '',
-            mobile2: quotation.customerDetails?.mobile2 || '',
-            address: quotation.customerDetails?.address || '',
-            taluka: quotation.customerDetails?.taluka || '',
-            district: quotation.customerDetails?.district || '',
-            financeNeeded: quotation.finance_needed ? 'Yes' : 'No',
-            status: quotation.status ? quotation.status.toUpperCase() : '',
-            expectedDelivery: quotation.expected_delivery_date ? 
-              moment(quotation.expected_delivery_date).format('DD/MM/YYYY') : '',
-            selectedModel1Name: selectedModel1Name,
-            selectedModel2Name: selectedModel2Name,
-            baseModelName: baseModelName
-          };
-  
-          worksheet.addRow(rowData);
-        });
-  
-        // Style header row
-        worksheet.getRow(1).eachCell((cell) => {
-          cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
-          cell.fill = {
-            type: 'pattern',
-            pattern: 'solid',
-            fgColor: { argb: 'FF4F81BD' }
-          };
-          cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-          cell.border = {
-            top: { style: 'thin' },
-            left: { style: 'thin' },
-            bottom: { style: 'thin' },
-            right: { style: 'thin' }
-          };
-        });
-  
-        // Style data rows
-        for (let i = 2; i <= worksheet.rowCount; i++) {
-          const row = worksheet.getRow(i);
-          row.eachCell((cell) => {
-            cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
-            cell.border = {
-              top: { style: 'thin' },
-              left: { style: 'thin' },
-              bottom: { style: 'thin' },
-              right: { style: 'thin' }
-            };
+
+          // Add data rows - ONE ROW PER QUOTATION
+          quotations.forEach((quotation, index) => {
+              // Get base model name
+              let baseModelName = '';
+              
+              // First try: check base_model_name field
+              if (quotation.base_model_name) {
+                  baseModelName = quotation.base_model_name;
+              }
+              // Second try: check populated base_model_id
+              else if (quotation.base_model_id?.model_name) {
+                  baseModelName = quotation.base_model_id.model_name;
+              }
+              // Third try: find base model from models array
+              else {
+                  const baseModel = quotation.models?.find(model => model.is_base_model);
+                  baseModelName = baseModel?.model_name || '';
+              }
+
+              // Get selected model names
+              let selectedModel1Name = '';
+              let selectedModel2Name = '';
+              
+              if (quotation.models && quotation.models.length > 0) {
+                  // Get first model
+                  if (quotation.models[0]) {
+                      selectedModel1Name = quotation.models[0].model_name || '';
+                  }
+                  // Get second model if exists
+                  if (quotation.models[1]) {
+                      selectedModel2Name = quotation.models[1].model_name || '';
+                  }
+              }
+
+              // Get sales person name using helper function
+              const salesPersonName = getSalesPersonName(quotation);
+              
+              // Format the row data EXACTLY as requested
+              const rowData = {
+                  sno: index + 1,
+                  quotationNumber: quotation.quotation_number || '',
+                  date: quotation.date ? moment(quotation.date).format('DD/MM/YYYY') : '',
+                  branch: quotation.userDetails?.branch?.name || '',
+                  salesPerson: salesPersonName,
+                  customerName: quotation.customerDetails?.name || '',
+                  mobile1: quotation.customerDetails?.mobile1 || '',
+                  mobile2: quotation.customerDetails?.mobile2 || '',
+                  address: quotation.customerDetails?.address || '',
+                  taluka: quotation.customerDetails?.taluka || '',
+                  district: quotation.customerDetails?.district || '',
+                  financeNeeded: quotation.finance_needed ? 'Yes' : 'No',
+                  status: quotation.status ? quotation.status.toUpperCase() : '',
+                  expectedDelivery: quotation.expected_delivery_date ? 
+                      moment(quotation.expected_delivery_date).format('DD/MM/YYYY') : '',
+                  selectedModel1Name: selectedModel1Name,
+                  selectedModel2Name: selectedModel2Name,
+                  baseModelName: baseModelName
+              };
+
+              worksheet.addRow(rowData);
           });
-        }
-  
-        // Auto-fit columns
-        worksheet.columns.forEach(column => {
-          const maxWidth = 40;
-          column.width = column.width ? Math.min(column.width, maxWidth) : 15;
-        });
-  
-        // Add auto-filter
-        if (worksheet.rowCount > 1) {
-          worksheet.autoFilter = {
-            from: 'A1',
-            to: `Q${worksheet.rowCount}`
-          };
-        }
-  
-        // Freeze header row
-        worksheet.views = [{ state: 'frozen', ySplit: 1 }];
-  
-        // Set response headers
-        const fileName = `quotation_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
-        
-        res.setHeader(
-          'Content-Type',
-          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        );
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${fileName}"`
-        );
-  
-        await workbook.xlsx.write(res);
-        res.end();
-  
-      } else {
-        // Return JSON format
-        const formattedQuotations = quotations.map(quotation => {
-          // Helper function for JSON too
-          const getSalesPersonName = (q) => {
-            if (q.userDetails?.full_name) return q.userDetails.full_name;
-            if (q.createdBy?.name) return q.createdBy.name;
-            if (q.userDetails?.username) return q.userDetails.username;
-            if (q.createdBy?.full_name) return q.createdBy.full_name;
-            return '';
-          };
-  
-          // Get base model name
-          let baseModelName = '';
-          if (quotation.base_model_name) {
-            baseModelName = quotation.base_model_name;
-          } else if (quotation.base_model_id?.model_name) {
-            baseModelName = quotation.base_model_id.model_name;
-          } else {
-            const baseModel = quotation.models?.find(model => model.is_base_model);
-            baseModelName = baseModel?.model_name || '';
+
+          // Add summary row at the bottom
+          worksheet.addRow([]);
+          worksheet.addRow(['Total Quotations:', quotations.length]);
+          const summaryRow = worksheet.getRow(worksheet.rowCount);
+          summaryRow.getCell(1).font = { bold: true };
+
+          // Style header row
+          const headerRowIndex = branchId === 'all' ? 4 : 1;
+          worksheet.getRow(headerRowIndex).eachCell((cell) => {
+              cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
+              cell.fill = {
+                  type: 'pattern',
+                  pattern: 'solid',
+                  fgColor: { argb: 'FF4F81BD' }
+              };
+              cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+              cell.border = {
+                  top: { style: 'thin' },
+                  left: { style: 'thin' },
+                  bottom: { style: 'thin' },
+                  right: { style: 'thin' }
+              };
+          });
+
+          // Style data rows
+          const startRow = branchId === 'all' ? 5 : 2;
+          for (let i = startRow; i <= worksheet.rowCount; i++) {
+              const row = worksheet.getRow(i);
+              // Skip if it's a summary or info row
+              if (row.getCell(1).value && typeof row.getCell(1).value === 'string' && 
+                  (row.getCell(1).value.includes('Report Type') || row.getCell(1).value.includes('Total'))) {
+                  continue;
+              }
+              row.eachCell((cell) => {
+                  cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+                  cell.border = {
+                      top: { style: 'thin' },
+                      left: { style: 'thin' },
+                      bottom: { style: 'thin' },
+                      right: { style: 'thin' }
+                  };
+              });
           }
-  
-          // Get selected model names
-          let selectedModel1Name = '';
-          let selectedModel2Name = '';
+
+          // Auto-fit columns
+          worksheet.columns.forEach(column => {
+              const maxWidth = 40;
+              column.width = column.width ? Math.min(column.width, maxWidth) : 15;
+          });
+
+          // Add auto-filter
+          if (worksheet.rowCount > 1) {
+              worksheet.autoFilter = {
+                  from: `A${headerRowIndex}`,
+                  to: `Q${worksheet.rowCount}`
+              };
+          }
+
+          // Freeze header row
+          worksheet.views = [{ state: 'frozen', ySplit: headerRowIndex }];
+
+          // Set response headers
+          let fileName = `quotation_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
+          if (branchId === 'all') {
+              fileName = `all_branches_quotation_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
+          } else if (branchId && quotations[0]?.userDetails?.branch?.name) {
+              fileName = `${quotations[0].userDetails.branch.name.replace(/\s/g, '_')}_quotations_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
+          }
           
-          if (quotation.models && quotation.models.length > 0) {
-            if (quotation.models[0]) {
-              selectedModel1Name = quotation.models[0].model_name || '';
-            }
-            if (quotation.models[1]) {
-              selectedModel2Name = quotation.models[1].model_name || '';
-            }
-          }
-  
-          return {
-            sno: index + 1,
-            quotation_number: quotation.quotation_number,
-            date: quotation.date,
-            expected_delivery_date: quotation.expected_delivery_date,
-            branch: quotation.userDetails?.branch?.name,
-            sales_person: getSalesPersonName(quotation),
-            customer_details: {
-              name: quotation.customerDetails?.name,
-              mobile1: quotation.customerDetails?.mobile1,
-              mobile2: quotation.customerDetails?.mobile2,
-              address: quotation.customerDetails?.address,
-              taluka: quotation.customerDetails?.taluka,
-              district: quotation.customerDetails?.district
-            },
-            finance_needed: quotation.finance_needed,
-            status: quotation.status,
-            selected_model_1_name: selectedModel1Name,
-            selected_model_2_name: selectedModel2Name,
-            base_model_name: baseModelName
-          };
-        });
-  
-        res.status(200).json({
-          success: true,
-          count: quotations.length,
-          data: formattedQuotations,
-          metadata: {
-            total_quotations: quotations.length,
-            date_range: filter.createdAt ? {
-              start: filter.createdAt.$gte ? filter.createdAt.$gte.toISOString() : undefined,
-              end: filter.createdAt.$lte ? filter.createdAt.$lte.toISOString() : undefined
-            } : undefined
-          }
-        });
+          res.setHeader(
+              'Content-Type',
+              'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          );
+          res.setHeader(
+              'Content-Disposition',
+              `attachment; filename="${fileName}"`
+          );
+
+          await workbook.xlsx.write(res);
+          res.end();
+
+      } else {
+          // Return JSON format with branch access info
+          const formattedQuotations = quotations.map((quotation, index) => {
+              // Helper function for JSON too
+              const getSalesPersonName = (q) => {
+                  if (q.userDetails?.full_name) return q.userDetails.full_name;
+                  if (q.createdBy?.name) return q.createdBy.name;
+                  if (q.userDetails?.username) return q.userDetails.username;
+                  if (q.createdBy?.full_name) return q.createdBy.full_name;
+                  return '';
+              };
+
+              // Get base model name
+              let baseModelName = '';
+              if (quotation.base_model_name) {
+                  baseModelName = quotation.base_model_name;
+              } else if (quotation.base_model_id?.model_name) {
+                  baseModelName = quotation.base_model_id.model_name;
+              } else {
+                  const baseModel = quotation.models?.find(model => model.is_base_model);
+                  baseModelName = baseModel?.model_name || '';
+              }
+
+              // Get selected model names
+              let selectedModel1Name = '';
+              let selectedModel2Name = '';
+              
+              if (quotation.models && quotation.models.length > 0) {
+                  if (quotation.models[0]) {
+                      selectedModel1Name = quotation.models[0].model_name || '';
+                  }
+                  if (quotation.models[1]) {
+                      selectedModel2Name = quotation.models[1].model_name || '';
+                  }
+              }
+
+              return {
+                  sno: index + 1,
+                  quotation_number: quotation.quotation_number,
+                  date: quotation.date,
+                  expected_delivery_date: quotation.expected_delivery_date,
+                  branch: quotation.userDetails?.branch?.name,
+                  branch_id: quotation.userDetails?.branch?._id,
+                  sales_person: getSalesPersonName(quotation),
+                  customer_details: {
+                      name: quotation.customerDetails?.name,
+                      mobile1: quotation.customerDetails?.mobile1,
+                      mobile2: quotation.customerDetails?.mobile2,
+                      address: quotation.customerDetails?.address,
+                      taluka: quotation.customerDetails?.taluka,
+                      district: quotation.customerDetails?.district
+                  },
+                  finance_needed: quotation.finance_needed,
+                  status: quotation.status,
+                  selected_model_1_name: selectedModel1Name,
+                  selected_model_2_name: selectedModel2Name,
+                  base_model_name: baseModelName
+              };
+          });
+
+          // Calculate summary statistics
+          const branchesInReport = [...new Set(quotations.map(q => q.userDetails?.branch?.name).filter(Boolean))];
+          const statusCount = {};
+          quotations.forEach(q => {
+              const status = q.status || 'UNKNOWN';
+              statusCount[status] = (statusCount[status] || 0) + 1;
+          });
+
+          res.status(200).json({
+              success: true,
+              count: quotations.length,
+              data: formattedQuotations,
+              availableBranches: availableBranches,
+              userAccessInfo: {
+                  hasAllBranchesAccess: hasAllBranchesAccess,
+                  branchAccess: branchAccess,
+                  accessibleBranchesCount: user.accessibleBranches?.length || 0,
+                  userBranch: user.branch ? { _id: user.branch._id, name: user.branch.name } : null
+              },
+              filters: {
+                  branchId: branchId || 'all',
+                  startDate: startDate,
+                  endDate: endDate,
+                  status: status,
+                  createdBy: createdBy,
+                  customerId: customerId
+              },
+              summary: {
+                  totalQuotations: quotations.length,
+                  branchesInReport: branchesInReport,
+                  branchCount: branchesInReport.length,
+                  statusBreakdown: statusCount,
+                  dateRange: filter.createdAt ? {
+                      start: filter.createdAt.$gte ? filter.createdAt.$gte.toISOString() : undefined,
+                      end: filter.createdAt.$lte ? filter.createdAt.$lte.toISOString() : undefined
+                  } : undefined
+              },
+              metadata: {
+                  total_quotations: quotations.length,
+                  date_range: filter.createdAt ? {
+                      start: filter.createdAt.$gte ? filter.createdAt.$gte.toISOString() : undefined,
+                      end: filter.createdAt.$lte ? filter.createdAt.$lte.toISOString() : undefined
+                  } : undefined
+              }
+          });
       }
-  
-    } catch (error) {
+
+  } catch (error) {
       console.error('Error generating quotation report:', error);
       res.status(500).json({
-        success: false,
-        message: 'Error generating quotation report',
-        error: error.message,
-        stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
+          success: false,
+          message: 'Error generating quotation report',
+          error: error.message,
+          stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
       });
-    }
-  };
+  }
+};
+
+// Helper function for empty result in Excel format
+async function sendEmptyQuotationResult(res, format, { availableBranches, showAllBranchesOption, filter }) {
+  if (format === 'excel') {
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Quotation Report');
+      
+      // Add info message
+      worksheet.addRow(['No Quotations Found']);
+      worksheet.addRow(['']);
+      worksheet.addRow(['Filters Applied:']);
+      worksheet.addRow([`Branch: ${filter['userDetails.branch._id'] || 'All'}`]);
+      worksheet.addRow([`Date Range: ${filter.createdAt?.$gte || 'Any'} to ${filter.createdAt?.$lte || 'Any'}`]);
+      worksheet.addRow([`Status: ${filter.status || 'Any'}`]);
+      worksheet.addRow(['']);
+      worksheet.addRow(['Available Branches:']);
+      availableBranches.forEach(branch => {
+          worksheet.addRow([`- ${branch.name}`]);
+      });
+      
+      const fileName = `empty_quotation_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      await workbook.xlsx.write(res);
+      res.end();
+  } else {
+      res.status(404).json({
+          success: false,
+          message: 'No quotations found for the specified criteria',
+          filter: filter,
+          availableBranches: availableBranches,
+          hasAllBranchesOption: showAllBranchesOption
+      });
+  }
+}
 /**
  * Generate insurance pending report with dynamic headers
  * @route GET /api/v1/reports/insurance/pending
@@ -6127,1606 +6343,1645 @@ exports.generateStockTransferReport = async (req, res) => {
 };
 
 exports.generateGCReport = async (req, res) => {
-  try {
-    const { 
-      branchId, 
-      startDate, 
-      endDate, 
-      financerId,
-      modelType, // ADDED: Model type filter
-      format = 'excel' 
-    } = req.query;
-
-    // Build filter conditions
-    const filter = {};
-
-    // Get user info from auth middleware
-    const userId = req.user.id;
-    
-    // Fetch user with all necessary data (same as getMe)
-    const user = await User.findById(userId)
-      .select('-otp -otpExpires -emailOtp -emailOtpExpires -password')
-      .populate({
-        path: 'roles',
-        select: 'name isSuperAdmin permissionsCount'
-      })
-      .populate('branch')
-      .populate({
-        path: 'accessibleBranches',
-        model: 'Branch',
-        select: '_id name address city state pincode phone email is_active logo1'
-      })
-      .lean();
-
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: 'User not found'
-      });
-    }
-
-    console.log(`👤 User: ${user.name} (${user.email})`);
-    console.log(`🏢 User's branch: ${user.branch?.name || 'None'}`);
-    console.log(`🔑 Branch Access Type: ${user.branchAccess || 'OWN'}`);
-    console.log(`🏢 Accessible Branches: ${user.accessibleBranches?.length || 0}`);
-    
-    // Check user roles and permissions from user object
-    const userRoles = user.roles || [];
-    
-    // Check if user is SUPERADMIN
-    const isActualSuperAdmin = userRoles.some(role => 
-      role.name === "SUPERADMIN"
-    ) || false;
-    
-    // Check if user has superadmin flag
-    const isSuperAdminFlag = userRoles.some(role => 
-      role.isSuperAdmin === true
-    ) || false;
-    
-    // Get branch access from user
-    const branchAccess = user.branchAccess || 'OWN';
-    
-    // Check if user has all branches access
-    let hasAllBranchesAccess = false;
-    
-    if (isActualSuperAdmin) {
-      hasAllBranchesAccess = true;
-      console.log('✅ User is SUPERADMIN - has access to all branches');
-    } else if (branchAccess === 'ALL') {
-      hasAllBranchesAccess = true;
-      console.log('✅ User has ALL branch access permission');
-    } else if (isSuperAdminFlag) {
-      hasAllBranchesAccess = true;
-      console.log('✅ User is ADMIN/GM - has access to all branches');
-    } else {
-      console.log('ℹ️ User has restricted branch access');
-    }
-
-    // ========== GET AVAILABLE BRANCHES FOR DROPDOWN ==========
-    let availableBranches = [];
-    
-    if (hasAllBranchesAccess) {
-      // User can see all active branches
-      availableBranches = await Branch.find({ is_active: true })
-        .select('_id name address city')
-        .sort({ name: 1 })
+    try {
+      const { 
+        branchId, 
+        startDate, 
+        endDate, 
+        financerId,
+        modelType,
+        format = 'excel' 
+      } = req.query;
+  
+      const filter = {};
+  
+      const userId = req.user.id;
+      
+      const user = await User.findById(userId)
+        .select('-otp -otpExpires -emailOtp -emailOtpExpires -password')
+        .populate({
+          path: 'roles',
+          select: 'name isSuperAdmin permissionsCount'
+        })
+        .populate('branch')
+        .populate({
+          path: 'accessibleBranches',
+          model: 'Branch',
+          select: '_id name address city state pincode phone email is_active logo1'
+        })
         .lean();
-      console.log(`✅ Fetched ${availableBranches.length} total branches for dropdown`);
-    } else if (branchAccess === 'ASSIGNED' && user.accessibleBranches) {
-      // User can see only assigned branches
-      availableBranches = user.accessibleBranches.map(branch => ({
-        _id: branch._id,
-        name: branch.name,
-        address: branch.address,
-        city: branch.city
-      })).sort((a, b) => a.name.localeCompare(b.name));
-      console.log(`✅ Using ${availableBranches.length} assigned branches for dropdown`);
-    } else if (user.branch) {
-      // User can see only their own branch
-      availableBranches = [{
-        _id: user.branch._id,
-        name: user.branch.name,
-        address: user.branch.address,
-        city: user.branch.city
-      }];
-      console.log('✅ Using only own branch for dropdown');
-    }
-    
-    // Add "All" option for users with multiple branch access
-    if (availableBranches.length > 1) {
-      availableBranches.unshift({
-        _id: 'all',
-        name: 'All Branches',
-        address: '',
-        city: ''
-      });
-      console.log('✅ Added "All Branches" option to dropdown');
-    }
-
-    // ========== APPLY BRANCH FILTER ==========
-    if (!hasAllBranchesAccess) {
-      if (branchAccess === 'ASSIGNED' && user.accessibleBranches && user.accessibleBranches.length > 0) {
-        // User has access to specific assigned branches
-        const accessibleBranchIds = user.accessibleBranches.map(branch => branch._id);
-        console.log(`User has access to ${accessibleBranchIds.length} assigned branches`);
+  
+      if (!user) {
+        return res.status(404).json({
+          success: false,
+          message: 'User not found'
+        });
+      }
+  
+      console.log(`👤 User: ${user.name} (${user.email})`);
+      console.log(`🏢 User's branch: ${user.branch?.name || 'None'}`);
+      console.log(`🔑 Branch Access Type: ${user.branchAccess || 'OWN'}`);
+      console.log(`🏢 Accessible Branches: ${user.accessibleBranches?.length || 0}`);
+      
+      const userRoles = user.roles || [];
+      
+      const isActualSuperAdmin = userRoles.some(role => 
+        role.name === "SUPERADMIN"
+      ) || false;
+      
+      const isSuperAdminFlag = userRoles.some(role => 
+        role.isSuperAdmin === true
+      ) || false;
+      
+      const branchAccess = user.branchAccess || 'OWN';
+      
+      let hasAllBranchesAccess = false;
+      
+      if (isActualSuperAdmin) {
+        hasAllBranchesAccess = true;
+        console.log('✅ User is SUPERADMIN - has access to all branches');
+      } else if (branchAccess === 'ALL') {
+        hasAllBranchesAccess = true;
+        console.log('✅ User has ALL branch access permission');
+      } else if (isSuperAdminFlag) {
+        hasAllBranchesAccess = true;
+        console.log('✅ User is ADMIN/GM - has access to all branches');
+      } else {
+        console.log('ℹ️ User has restricted branch access');
+      }
+  
+      let availableBranches = [];
+      
+      if (hasAllBranchesAccess) {
+        availableBranches = await Branch.find({ is_active: true })
+          .select('_id name address city')
+          .sort({ name: 1 })
+          .lean();
+        console.log(`✅ Fetched ${availableBranches.length} total branches for dropdown`);
+      } else if (branchAccess === 'ASSIGNED' && user.accessibleBranches) {
+        availableBranches = user.accessibleBranches.map(branch => ({
+          _id: branch._id,
+          name: branch.name,
+          address: branch.address,
+          city: branch.city
+        })).sort((a, b) => a.name.localeCompare(b.name));
+        console.log(`✅ Using ${availableBranches.length} assigned branches for dropdown`);
+      } else if (user.branch) {
+        availableBranches = [{
+          _id: user.branch._id,
+          name: user.branch.name,
+          address: user.branch.address,
+          city: user.branch.city
+        }];
+        console.log('✅ Using only own branch for dropdown');
+      }
+      
+      if (availableBranches.length > 1) {
+        availableBranches.unshift({
+          _id: 'all',
+          name: 'All Branches',
+          address: '',
+          city: ''
+        });
+        console.log('✅ Added "All Branches" option to dropdown');
+      }
+  
+      if (startDate || endDate) {
+        filter.receiptDate = {};
+        if (startDate) {
+          const start = new Date(startDate);
+          start.setHours(0, 0, 0, 0);
+          filter.receiptDate.$gte = start;
+        }
+        if (endDate) {
+          const end = new Date(endDate);
+          end.setHours(23, 59, 59, 999);
+          filter.receiptDate.$lte = end;
+        }
+      }
+  
+      let bookingIdsFromFinancer = null;
+      if (financerId) {
+        const bookingsWithFinancer = await Booking.find({
+          'payment.financer': new mongoose.Types.ObjectId(financerId)
+        }).select('_id').lean();
         
-        // If branchId is provided in query, check if it's in accessible branches
-        if (branchId) {
-          if (branchId === 'all') {
-            // User selected "All" - show all accessible branches
-            filter.branch = { $in: accessibleBranchIds };
-            console.log('✅ Showing all accessible branches');
-          } else {
-            const requestedBranchId = new mongoose.Types.ObjectId(branchId);
-            const hasAccess = accessibleBranchIds.some(branchId => 
-              branchId.toString() === requestedBranchId.toString()
-            );
-            
-            if (!hasAccess) {
-              return res.status(403).json({
-                success: false,
-                message: 'You do not have access to this branch'
-              });
+        bookingIdsFromFinancer = bookingsWithFinancer.map(b => b._id);
+        console.log(`✅ Filtering by financer: ${financerId}, found ${bookingIdsFromFinancer.length} bookings`);
+      }
+  
+      let bookingIdsFromBranch = null;
+      let selectedBranchName = null;
+  
+      if (!hasAllBranchesAccess) {
+        if (branchAccess === 'ASSIGNED' && user.accessibleBranches && user.accessibleBranches.length > 0) {
+          const accessibleBranchIds = user.accessibleBranches.map(branch => branch._id);
+          console.log(`User has access to ${accessibleBranchIds.length} assigned branches`);
+          
+          if (branchId) {
+            if (branchId === 'all') {
+              const bookings = await Booking.find({ 
+                branch: { $in: accessibleBranchIds }
+              }).select('_id').lean();
+              bookingIdsFromBranch = bookings.map(b => b._id);
+              console.log(`✅ Showing all accessible branches (${bookingIdsFromBranch?.length || 0} bookings)`);
+            } else {
+              const requestedBranchId = new mongoose.Types.ObjectId(branchId);
+              const hasAccess = accessibleBranchIds.some(bid => 
+                bid.toString() === requestedBranchId.toString()
+              );
+              
+              if (!hasAccess) {
+                return res.status(403).json({
+                  success: false,
+                  message: 'You do not have access to this branch'
+                });
+              }
+              
+              const branch = await Branch.findById(requestedBranchId).select('name').lean();
+              selectedBranchName = branch?.name;
+              
+              const bookings = await Booking.find({ 
+                branch: requestedBranchId
+              }).select('_id').lean();
+              bookingIdsFromBranch = bookings.map(b => b._id);
+              console.log(`✅ Filtering by branch: ${branchId} (${bookingIdsFromBranch?.length || 0} bookings)`);
             }
-            filter.branch = requestedBranchId;
-            console.log(`✅ Filtering by branch: ${branchId}`);
+          } else {
+            const bookings = await Booking.find({ 
+              branch: { $in: accessibleBranchIds }
+            }).select('_id').lean();
+            bookingIdsFromBranch = bookings.map(b => b._id);
+            console.log(`✅ Showing all accessible branches (${bookingIdsFromBranch?.length || 0} bookings)`);
           }
         } else {
-          // If no branchId specified, show all accessible branches
-          filter.branch = { $in: accessibleBranchIds };
-          console.log('✅ Showing all accessible branches (no branch filter)');
+          console.log('User has only OWN branch access');
+          if (user.branch && user.branch._id) {
+            selectedBranchName = user.branch.name;
+            const bookings = await Booking.find({ 
+              branch: user.branch._id
+            }).select('_id').lean();
+            bookingIdsFromBranch = bookings.map(b => b._id);
+            console.log(`✅ Filtering by own branch: ${user.branch._id} (${bookingIdsFromBranch?.length || 0} bookings)`);
+          } else {
+            return res.status(403).json({
+              success: false,
+              message: 'You do not have access to any branch'
+            });
+          }
         }
       } else {
-        // User has only OWN branch access
-        console.log('User has only OWN branch access');
-        if (user.branch && user.branch._id) {
-          filter.branch = user.branch._id;
-          console.log(`✅ Filtering by own branch: ${user.branch._id}`);
+        if (branchId && branchId !== 'all') {
+          const requestedBranchId = new mongoose.Types.ObjectId(branchId);
+          const branch = await Branch.findById(requestedBranchId).select('name').lean();
+          selectedBranchName = branch?.name;
+          
+          const bookings = await Booking.find({ 
+            branch: requestedBranchId
+          }).select('_id').lean();
+          bookingIdsFromBranch = bookings.map(b => b._id);
+          console.log(`✅ Filtering by branch: ${branchId} (${bookingIdsFromBranch?.length || 0} bookings)`);
         } else {
-          return res.status(403).json({
-            success: false,
-            message: 'You do not have access to any branch'
+          console.log('✅ Showing ALL branches (no branch filter)');
+        }
+      }
+  
+      let finalBookingIds = null;
+      
+      if (bookingIdsFromBranch && bookingIdsFromFinancer) {
+        const branchIdSet = new Set(bookingIdsFromBranch.map(id => id.toString()));
+        finalBookingIds = bookingIdsFromFinancer.filter(id => branchIdSet.has(id.toString()));
+        console.log(`✅ Combined branch + financer filter: ${finalBookingIds.length} bookings`);
+      } else if (bookingIdsFromBranch) {
+        finalBookingIds = bookingIdsFromBranch;
+        console.log(`✅ Using branch filter only: ${finalBookingIds.length} bookings`);
+      } else if (bookingIdsFromFinancer) {
+        finalBookingIds = bookingIdsFromFinancer;
+        console.log(`✅ Using financer filter only: ${finalBookingIds.length} bookings`);
+      }
+  
+      if (finalBookingIds && finalBookingIds.length > 0) {
+        filter.booking = { $in: finalBookingIds };
+      } else if (finalBookingIds && finalBookingIds.length === 0) {
+        console.log('⚠️ No bookings found for selected branch/financer criteria');
+        return res.status(404).json({
+          success: false,
+          message: 'No bookings found for the specified branch/financer criteria',
+          availableBranches: availableBranches,
+          userAccessInfo: {
+            hasAllBranchesAccess: hasAllBranchesAccess,
+            branchAccess: branchAccess,
+            accessibleBranchesCount: user.accessibleBranches?.length || 0
+          }
+        });
+      }
+  
+      filter.paymentMode = 'Finance Disbursement';
+      filter.gcAmount = { $gt: 0 };
+      filter.approvalStatus = 'Approved';
+      filter.isDebit = false;
+  
+      console.log('GC Report Filter:', JSON.stringify(filter, null, 2));
+  
+      const ledgerEntries = await Ledger.find(filter)
+        .populate({
+          path: 'booking',
+          select: 'bookingNumber customerDetails model payment branch',
+          populate: [
+            {
+              path: 'model',
+              select: 'model_name model_type type'
+            },
+            {
+              path: 'payment.financer',
+              select: 'name'
+            },
+            {
+              path: 'branch',
+              select: 'name'
+            }
+          ]
+        })
+        .populate({
+          path: 'receivedBy',
+          select: 'name email'
+        })
+        .sort({ receiptDate: -1 })
+        .lean();
+  
+      console.log(`Found ${ledgerEntries.length} ledger entries with GC amounts`);
+  
+      const allModelTypes = new Set();
+      const modelTypeCounts = {};
+      
+      ledgerEntries.forEach(entry => {
+        const modelTypeFromModelType = entry.booking?.model?.model_type || '';
+        const modelTypeFromType = entry.booking?.model?.type || '';
+        const value = modelTypeFromModelType || modelTypeFromType || 'NULL/UNDEFINED';
+        
+        allModelTypes.add(value);
+        modelTypeCounts[value] = (modelTypeCounts[value] || 0) + 1;
+      });
+      
+      console.log('========== DEBUG: MODEL TYPE ANALYSIS ==========');
+      console.log(`Total ledger entries: ${ledgerEntries.length}`);
+      console.log(`Unique model types found: ${Array.from(allModelTypes).join(', ')}`);
+      console.log('Model type distribution:');
+      Object.entries(modelTypeCounts).forEach(([type, count]) => {
+        console.log(`  "${type}": ${count} entries (${((count / ledgerEntries.length) * 100).toFixed(1)}%)`);
+      });
+      console.log('================================================');
+  
+      let filteredLedgerEntries = ledgerEntries;
+      
+      if (modelType) {
+        console.log(`Applying model type filter: ${modelType}`);
+        
+        filteredLedgerEntries = ledgerEntries.filter(entry => {
+          const modelTypeFromModelType = entry.booking?.model?.model_type || '';
+          const modelTypeFromType = entry.booking?.model?.type || '';
+          const entryModelType = modelTypeFromModelType || modelTypeFromType;
+          
+          return entryModelType.toUpperCase() === modelType.toUpperCase();
+        });
+        
+        console.log(`Filtered from ${ledgerEntries.length} to ${filteredLedgerEntries.length} entries for model type: ${modelType}`);
+      }
+  
+      if (filteredLedgerEntries.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: `No GC payments found for the specified criteria${modelType ? ` with model type: ${modelType}` : ''}`,
+          debug: {
+            totalLedgerEntries: ledgerEntries.length,
+            modelTypesFound: Array.from(allModelTypes),
+            modelTypeRequested: modelType || 'none',
+            modelTypeDistribution: modelTypeCounts,
+            sampleEntry: ledgerEntries[0] ? {
+              bookingNumber: ledgerEntries[0].booking?.bookingNumber,
+              modelName: ledgerEntries[0].booking?.model?.model_name,
+              modelType: ledgerEntries[0].booking?.model?.model_type || ledgerEntries[0].booking?.model?.type
+            } : null
+          },
+          availableBranches: availableBranches,
+          userAccessInfo: {
+            hasAllBranchesAccess: hasAllBranchesAccess,
+            branchAccess: branchAccess,
+            accessibleBranchesCount: user.accessibleBranches?.length || 0
+          }
+        });
+      }
+  
+      if (format === 'excel') {
+        const workbook = new ExcelJS.Workbook();
+        
+        let worksheetName = 'GC Report';
+        if (selectedBranchName) {
+          worksheetName = `${selectedBranchName} GC Report`;
+        } else if (hasAllBranchesAccess && (!branchId || branchId === 'all')) {
+          worksheetName = 'All Branches GC Report';
+        }
+        
+        const worksheet = workbook.addWorksheet(worksheetName);
+  
+        const headers = [
+          'S.No',
+          'Receipt Date',
+          'Booking Number',
+          'Branch Name',
+          'Customer Name',
+          'Model',
+          'Model Type',
+          'Financier Name',
+          'Total Amount Paid',
+          'GC Amount',
+          'GC Amount Received',
+          'Receipt Number',
+          'Transaction Reference',
+          'Received By'
+        ];
+  
+        const columns = headers.map((header, index) => {
+          let width = 20;
+          
+          if (header === 'S.No') width = 8;
+          else if (header === 'Receipt Date') width = 15;
+          else if (header === 'Booking Number') width = 18;
+          else if (header === 'Branch Name') width = 20;
+          else if (header === 'Customer Name') width = 25;
+          else if (header === 'Model') width = 20;
+          else if (header === 'Model Type') width = 15;
+          else if (header === 'Financier Name') width = 25;
+          else if (header === 'Total Amount Paid' || header === 'GC Amount' || header === 'GC Amount Received') {
+            width = 18;
+          } else if (header === 'Receipt Number') width = 20;
+          else if (header === 'Transaction Reference') width = 25;
+          else if (header === 'Received By') width = 20;
+  
+          return {
+            header: header,
+            key: `col_${index}`,
+            width: width,
+            style: header.includes('Amount') ? { numFmt: '#,##0.00' } : {}
+          };
+        });
+  
+        worksheet.columns = columns;
+  
+        filteredLedgerEntries.forEach((entry, index) => {
+          const rowData = {};
+          
+          rowData['col_0'] = index + 1;
+          rowData['col_1'] = entry.receiptDate ? moment(entry.receiptDate).format('DD/MM/YYYY') : '';
+          rowData['col_2'] = entry.booking?.bookingNumber || '';
+          rowData['col_3'] = entry.booking?.branch?.name || '';
+          rowData['col_4'] = entry.booking?.customerDetails?.name || '';
+          rowData['col_5'] = entry.booking?.model?.model_name || '';
+          
+          const modelTypeValue = entry.booking?.model?.model_type || entry.booking?.model?.type || '';
+          rowData['col_6'] = modelTypeValue;
+          
+          let financierName = '';
+          if (entry.booking?.payment?.type === 'FINANCE' && entry.booking?.payment?.financer) {
+            financierName = entry.booking.payment.financer.name || '';
+          }
+          rowData['col_7'] = financierName;
+          
+          rowData['col_8'] = entry.amount || 0;
+          rowData['col_9'] = entry.gcAmount || 0;
+          rowData['col_10'] = entry.gcAmount || 0;
+          rowData['col_11'] = entry.receiptNumber || '';
+          rowData['col_12'] = entry.transactionReference || '';
+          rowData['col_13'] = entry.receivedBy?.name || '';
+  
+          worksheet.addRow(rowData);
+        });
+  
+        worksheet.getRow(1).eachCell((cell) => {
+          cell.font = { 
+            bold: true, 
+            color: { argb: 'FFFFFFFF' },
+            size: 11
+          };
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: 'FF2E75B5' }
+          };
+          cell.alignment = { 
+            vertical: 'middle', 
+            horizontal: 'center',
+            wrapText: true
+          };
+          cell.border = {
+            top: { style: 'thin', color: { argb: 'FF000000' } },
+            left: { style: 'thin', color: { argb: 'FF000000' } },
+            bottom: { style: 'thin', color: { argb: 'FF000000' } },
+            right: { style: 'thin', color: { argb: 'FF000000' } }
+          };
+        });
+  
+        for (let i = 1; i <= filteredLedgerEntries.length; i++) {
+          const row = worksheet.getRow(i + 1);
+          
+          [8, 9, 10].forEach(colIndex => {
+            const cell = row.getCell(colIndex + 1);
+            if (typeof cell.value === 'number') {
+              cell.numFmt = '#,##0.00';
+              cell.alignment = { horizontal: 'right' };
+            }
           });
         }
-      }
-    } else {
-      // User has all branches permission
-      if (branchId) {
-        if (branchId === 'all') {
-          // Show all branches (no filter)
-          console.log('✅ Showing ALL branches (SUPERADMIN/ADMIN with "All" selected)');
-        } else {
-          filter.branch = new mongoose.Types.ObjectId(branchId);
-          console.log(`✅ Filtering by branch: ${branchId}`);
-        }
-      } else {
-        // If no branchId specified, show all branches
-        console.log('✅ Showing ALL branches (no branch filter)');
-      }
-    }
-
-    // ========== DATE RANGE FILTER ==========
-    // Date range filter for receiptDate
-    if (startDate || endDate) {
-      filter.receiptDate = {};
-      if (startDate) {
-        const start = new Date(startDate);
-        start.setHours(0, 0, 0, 0);
-        filter.receiptDate.$gte = start;
-      }
-      if (endDate) {
-        const end = new Date(endDate);
-        end.setHours(23, 59, 59, 999);
-        filter.receiptDate.$lte = end;
-      }
-    }
-
-    // ========== FINANCER FILTER ==========
-    if (financerId) {
-      // First get all bookings with this financer
-      const bookingsWithFinancer = await Booking.find({
-        'payment.financer': new mongoose.Types.ObjectId(financerId)
-      }).select('_id').lean();
-      
-      const bookingIds = bookingsWithFinancer.map(b => b._id);
-      filter.booking = { $in: bookingIds };
-      console.log(`✅ Filtering by financer: ${financerId}, found ${bookingIds.length} bookings`);
-    }
-
-    // ========== FILTER FOR FINANCE DISBURSEMENTS WITH GC AMOUNT ==========
-    // We're looking for ledger entries where paymentMode is 'Finance Disbursement' AND gcAmount > 0
-    filter.paymentMode = 'Finance Disbursement';
-    filter.gcAmount = { $gt: 0 };
-    filter.approvalStatus = 'Approved';
-    filter.isDebit = false; // Only credit entries (receipts)
-
-    console.log('GC Report Filter:', JSON.stringify(filter, null, 2));
-
-    // ========== FETCH LEDGER ENTRIES WITH GC AMOUNTS ==========
-    const ledgerEntries = await Ledger.find(filter)
-      .populate({
-        path: 'booking',
-        select: 'bookingNumber customerDetails model payment branch',
-        populate: [
-          {
-            path: 'model',
-            select: 'model_name model_type' // ADDED: model_type
-          },
-          {
-            path: 'payment.financer',
-            select: 'name'
-          },
-          {
-            path: 'branch',
-            select: 'name'
+  
+        const totalsRow = worksheet.addRow({});
+        
+        const totalAmount = filteredLedgerEntries.reduce((sum, entry) => sum + (entry.amount || 0), 0);
+        const totalGCAmount = filteredLedgerEntries.reduce((sum, entry) => sum + (entry.gcAmount || 0), 0);
+        const totalGCReceived = totalGCAmount;
+        
+        totalsRow.getCell(9).value = totalAmount;
+        totalsRow.getCell(10).value = totalGCAmount;
+        totalsRow.getCell(11).value = totalGCReceived;
+        
+        totalsRow.eachCell((cell) => {
+          cell.font = { bold: true };
+          if (cell.col >= 9 && cell.col <= 11) {
+            cell.numFmt = '#,##0.00';
+            cell.alignment = { horizontal: 'right' };
+            cell.fill = {
+              type: 'pattern',
+              pattern: 'solid',
+              fgColor: { argb: 'FFF2F2F2' }
+            };
           }
-        ]
-      })
-      .populate({
-        path: 'receivedBy',
-        select: 'name email'
-      })
-      .sort({ receiptDate: -1 })
-      .lean();
-
-    console.log(`Found ${ledgerEntries.length} ledger entries with GC amounts`);
-
-    // ========== APPLY MODEL TYPE FILTER IF PROVIDED ==========
-    let filteredLedgerEntries = ledgerEntries;
-    
-    if (modelType) {
-      console.log(`Applying model type filter: ${modelType}`);
-      
-      filteredLedgerEntries = ledgerEntries.filter(entry => {
-        const entryModelType = entry.booking?.model?.model_type || '';
-        return entryModelType.toUpperCase() === modelType.toUpperCase();
-      });
-      
-      console.log(`Filtered from ${ledgerEntries.length} to ${filteredLedgerEntries.length} entries for model type: ${modelType}`);
-    }
-
-    if (filteredLedgerEntries.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'No GC payments found for the specified criteria',
-        availableBranches: availableBranches,
-        userAccessInfo: {
-          hasAllBranchesAccess: hasAllBranchesAccess,
-          branchAccess: branchAccess,
-          accessibleBranchesCount: user.accessibleBranches?.length || 0
-        }
-      });
-    }
-
-    // ========== GENERATE EXCEL REPORT ==========
-    if (format === 'excel') {
-      const workbook = new ExcelJS.Workbook();
-      
-      // Create worksheet name
-      let worksheetName = 'GC Report';
-      if (filter.branch && typeof filter.branch === 'object' && !filter.branch.$in) {
-        const firstEntry = filteredLedgerEntries[0];
-        if (firstEntry?.booking?.branch?.name) {
-          worksheetName = `${firstEntry.booking.branch.name} GC Report`;
-        }
-      } else if (hasAllBranchesAccess && (!branchId || branchId === 'all')) {
-        worksheetName = 'All Branches GC Report';
-      }
-      
-      const worksheet = workbook.addWorksheet(worksheetName);
-
-      // Define headers
-      const headers = [
-        'S.No',
-        'Receipt Date',
-        'Booking Number',
-        'Branch Name',
-        'Customer Name',
-        'Model',
-        'Model Type', // ADDED: Model Type column
-        'Financier Name',
-        'Total Amount Paid',
-        'GC Amount',
-        'GC Amount Received',
-        'Receipt Number',
-        'Transaction Reference',
-        'Received By'
-      ];
-
-      // Set worksheet columns
-      const columns = headers.map((header, index) => {
-        let width = 20;
+        });
         
-        if (header === 'S.No') width = 8;
-        else if (header === 'Receipt Date') width = 15;
-        else if (header === 'Booking Number') width = 18;
-        else if (header === 'Branch Name') width = 20;
-        else if (header === 'Customer Name') width = 25;
-        else if (header === 'Model') width = 20;
-        else if (header === 'Model Type') width = 15; // ADDED: Model Type width
-        else if (header === 'Financier Name') width = 25;
-        else if (header === 'Total Amount Paid' || header === 'GC Amount' || header === 'GC Amount Received') {
-          width = 18;
-        } else if (header === 'Receipt Number') width = 20;
-        else if (header === 'Transaction Reference') width = 25;
-        else if (header === 'Received By') width = 20;
-
-        return {
-          header: header,
-          key: `col_${index}`,
-          width: width,
-          style: header.includes('Amount') ? { numFmt: '#,##0.00' } : {}
+        totalsRow.getCell(1).value = 'TOTALS:';
+        totalsRow.getCell(1).alignment = { horizontal: 'right' };
+        totalsRow.getCell(1).font = { bold: true };
+  
+        if (worksheet.rowCount > 1) {
+          const lastColLetter = String.fromCharCode(64 + worksheet.columnCount);
+          worksheet.autoFilter = {
+            from: 'A1',
+            to: `${lastColLetter}${worksheet.rowCount}`
+          };
+        }
+  
+        worksheet.views = [{ state: 'frozen', ySplit: 1 }];
+  
+        const summarySheet = workbook.addWorksheet('Summary');
+  
+        summarySheet.mergeCells('A1:D1');
+        const titleCell = summarySheet.getCell('A1');
+        titleCell.value = 'GC REPORT SUMMARY';
+        titleCell.font = { bold: true, size: 16, color: { argb: 'FFFFFFFF' } };
+        titleCell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FF4F81BD' }
         };
-      });
-
-      worksheet.columns = columns;
-
-      // Add data rows
-      filteredLedgerEntries.forEach((entry, index) => {
-        const rowData = {};
-        
-        // S.No
-        rowData['col_0'] = index + 1;
-        
-        // Receipt Date
-        rowData['col_1'] = entry.receiptDate ? moment(entry.receiptDate).format('DD/MM/YYYY') : '';
-        
-        // Booking Number
-        rowData['col_2'] = entry.booking?.bookingNumber || '';
-        
-        // Branch Name
-        rowData['col_3'] = entry.booking?.branch?.name || '';
-        
-        // Customer Name
-        rowData['col_4'] = entry.booking?.customerDetails?.name || '';
-        
-        // Model
-        rowData['col_5'] = entry.booking?.model?.model_name || '';
-        
-        // Model Type (ADDED)
-        rowData['col_6'] = entry.booking?.model?.model_type || '';
-        
-        // Financier Name
-        let financierName = '';
-        if (entry.booking?.payment?.type === 'FINANCE' && entry.booking?.payment?.financer) {
-          financierName = entry.booking.payment.financer.name || '';
-        }
-        rowData['col_7'] = financierName;
-        
-        // Total Amount Paid (Gross Amount)
-        rowData['col_8'] = entry.amount || 0;
-        
-        // GC Amount (from ledger entry)
-        rowData['col_9'] = entry.gcAmount || 0;
-        
-        // GC Amount Received (this is the GC amount itself - what was actually received as GC)
-        rowData['col_10'] = entry.gcAmount || 0;
-        
-        // Receipt Number
-        rowData['col_11'] = entry.receiptNumber || '';
-        
-        // Transaction Reference
-        rowData['col_12'] = entry.transactionReference || '';
-        
-        // Received By
-        rowData['col_13'] = entry.receivedBy?.name || '';
-
-        worksheet.addRow(rowData);
-      });
-
-      // Style the header row
-      worksheet.getRow(1).eachCell((cell) => {
-        cell.font = { 
-          bold: true, 
-          color: { argb: 'FFFFFFFF' },
-          size: 11
-        };
-        cell.fill = {
+        titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  
+        const infoRows = [
+          ['Report Generated:', moment().format('DD MMM YYYY HH:mm:ss')],
+          ['Total GC Entries:', filteredLedgerEntries.length],
+          ['Date Range:', startDate && endDate ? `${moment(startDate).format('DD/MM/YYYY')} to ${moment(endDate).format('DD/MM/YYYY')}` : 'All Dates'],
+          ['Branch Filter:', selectedBranchName || branchId || (hasAllBranchesAccess ? 'All Branches' : 'User Accessible Branches')],
+          ['Model Type Filter:', modelType || 'All'],
+          ['Financier Filter:', financerId ? 'Specific Financer' : 'All Financiers']
+        ];
+  
+        infoRows.forEach(([label, value], index) => {
+          const rowNum = index + 3;
+          summarySheet.getCell(`A${rowNum}`).value = label;
+          summarySheet.getCell(`B${rowNum}`).value = value;
+          summarySheet.getCell(`B${rowNum}`).font = { bold: true };
+        });
+  
+        const financialStartRow = infoRows.length + 5;
+  
+        summarySheet.mergeCells(`A${financialStartRow}:C${financialStartRow}`);
+        const financialTitleCell = summarySheet.getCell(`A${financialStartRow}`);
+        financialTitleCell.value = 'FINANCIAL SUMMARY';
+        financialTitleCell.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
+        financialTitleCell.fill = {
           type: 'pattern',
           pattern: 'solid',
           fgColor: { argb: 'FF2E75B5' }
         };
-        cell.alignment = { 
-          vertical: 'middle', 
-          horizontal: 'center',
-          wrapText: true
-        };
-        cell.border = {
-          top: { style: 'thin', color: { argb: 'FF000000' } },
-          left: { style: 'thin', color: { argb: 'FF000000' } },
-          bottom: { style: 'thin', color: { argb: 'FF000000' } },
-          right: { style: 'thin', color: { argb: 'FF000000' } }
-        };
-      });
-
-      // Format all amount columns
-      for (let i = 1; i <= filteredLedgerEntries.length; i++) {
-        const row = worksheet.getRow(i + 1);
-        
-        // Format amount columns (columns 8, 9, 10 - zero-based)
-        [8, 9, 10].forEach(colIndex => {
-          const cell = row.getCell(colIndex + 1);
-          if (typeof cell.value === 'number') {
-            cell.numFmt = '#,##0.00';
-            cell.alignment = { horizontal: 'right' };
-          }
-        });
-      }
-
-      // Add totals row
-      const totalsRow = worksheet.addRow({});
-      
-      // Calculate totals
-      const totalAmount = filteredLedgerEntries.reduce((sum, entry) => sum + (entry.amount || 0), 0);
-      const totalGCAmount = filteredLedgerEntries.reduce((sum, entry) => sum + (entry.gcAmount || 0), 0);
-      const totalGCReceived = totalGCAmount; // GC Received is same as GC Amount
-      
-      // Set totals
-      totalsRow.getCell(9).value = totalAmount; // Total Amount Paid (column 9)
-      totalsRow.getCell(10).value = totalGCAmount; // GC Amount (column 10)
-      totalsRow.getCell(11).value = totalGCReceived; // GC Amount Received (column 11)
-      
-      // Style totals row
-      totalsRow.eachCell((cell) => {
-        cell.font = { bold: true };
-        if (cell.col >= 9 && cell.col <= 11) {
-          cell.numFmt = '#,##0.00';
-          cell.alignment = { horizontal: 'right' };
+        financialTitleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  
+        const financialHeaders = ['Description', 'Amount', 'Percentage'];
+        const financialHeaderRow = financialStartRow + 1;
+        financialHeaders.forEach((header, colIndex) => {
+          const cell = summarySheet.getCell(`${String.fromCharCode(65 + colIndex)}${financialHeaderRow}`);
+          cell.value = header;
+          cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
           cell.fill = {
             type: 'pattern',
             pattern: 'solid',
-            fgColor: { argb: 'FFF2F2F2' }
+            fgColor: { argb: 'FF4F81BD' }
           };
-        }
-      });
-      
-      // Add label to totals row
-      totalsRow.getCell(1).value = 'TOTALS:';
-      totalsRow.getCell(1).alignment = { horizontal: 'right' };
-      totalsRow.getCell(1).font = { bold: true };
-
-      // Auto-filter for all columns
-      if (worksheet.rowCount > 1) {
-        const lastColLetter = String.fromCharCode(64 + worksheet.columnCount);
-        worksheet.autoFilter = {
-          from: 'A1',
-          to: `${lastColLetter}${worksheet.rowCount}`
-        };
-      }
-
-      // Freeze header row
-      worksheet.views = [
-        { state: 'frozen', ySplit: 1 }
-      ];
-
-      // ========== SUMMARY SHEET ==========
-      const summarySheet = workbook.addWorksheet('Summary');
-
-      // Summary Title
-      summarySheet.mergeCells('A1:D1');
-      const titleCell = summarySheet.getCell('A1');
-      titleCell.value = 'GC REPORT SUMMARY';
-      titleCell.font = { bold: true, size: 16, color: { argb: 'FFFFFFFF' } };
-      titleCell.fill = {
-        type: 'pattern',
-        pattern: 'solid',
-        fgColor: { argb: 'FF4F81BD' }
-      };
-      titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-      // Report Info
-      const infoRows = [
-        ['Report Generated:', moment().format('DD MMM YYYY HH:mm:ss')],
-        ['Total GC Entries:', filteredLedgerEntries.length],
-        ['Date Range:', startDate && endDate ? `${moment(startDate).format('DD/MM/YYYY')} to ${moment(endDate).format('DD/MM/YYYY')}` : 'All Dates'],
-        ['Branch Filter:', branchId || (hasAllBranchesAccess ? 'All Branches' : 'User Accessible Branches')],
-        ['Model Type Filter:', modelType || 'All'], // ADDED: Model type filter info
-        ['Financier Filter:', financerId ? 'Specific Financer' : 'All Financiers']
-      ];
-
-      infoRows.forEach(([label, value], index) => {
-        const rowNum = index + 3;
-        summarySheet.getCell(`A${rowNum}`).value = label;
-        summarySheet.getCell(`B${rowNum}`).value = value;
-        summarySheet.getCell(`B${rowNum}`).font = { bold: true };
-      });
-
-      // ========== FINANCIAL SUMMARY ==========
-      const financialStartRow = infoRows.length + 5;
-
-      // Financial Summary Title
-      summarySheet.mergeCells(`A${financialStartRow}:C${financialStartRow}`);
-      const financialTitleCell = summarySheet.getCell(`A${financialStartRow}`);
-      financialTitleCell.value = 'FINANCIAL SUMMARY';
-      financialTitleCell.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
-      financialTitleCell.fill = {
-        type: 'pattern',
-        pattern: 'solid',
-        fgColor: { argb: 'FF2E75B5' }
-      };
-      financialTitleCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-      // Financial Summary Headers
-      const financialHeaders = ['Description', 'Amount', 'Percentage'];
-      const financialHeaderRow = financialStartRow + 1;
-      financialHeaders.forEach((header, colIndex) => {
-        const cell = summarySheet.getCell(`${String.fromCharCode(65 + colIndex)}${financialHeaderRow}`);
-        cell.value = header;
-        cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        cell.fill = {
-          type: 'pattern',
-          pattern: 'solid',
-          fgColor: { argb: 'FF4F81BD' }
-        };
-        cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        cell.border = {
-          top: { style: 'thin' },
-          left: { style: 'thin' },
-          bottom: { style: 'thin' },
-          right: { style: 'thin' }
-        };
-      });
-
-      // Financial Summary Data
-      const financialData = [
-        ['Total Amount Paid', totalAmount],
-        ['Total GC Amount', totalGCAmount],
-        ['Total GC Amount Received', totalGCReceived],
-        ['GC Percentage of Total', totalAmount > 0 ? `${((totalGCAmount / totalAmount) * 100).toFixed(2)}%` : '0%']
-      ];
-
-      financialData.forEach(([description, amount], index) => {
-        const rowNum = financialHeaderRow + 1 + index;
-        
-        summarySheet.getCell(`A${rowNum}`).value = description;
-        summarySheet.getCell(`B${rowNum}`).value = typeof amount === 'number' ? amount : amount;
-        summarySheet.getCell(`C${rowNum}`).value = index === 3 ? amount : totalAmount > 0 ? `${((amount / totalAmount) * 100).toFixed(2)}%` : '0%';
-        
-        // Style
-        [summarySheet.getCell(`A${rowNum}`), summarySheet.getCell(`B${rowNum}`), summarySheet.getCell(`C${rowNum}`)].forEach((cell, cellIndex) => {
-          cell.alignment = { 
-            horizontal: cellIndex === 0 ? 'left' : 'right',
-            vertical: 'middle'
-          };
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
           cell.border = {
             top: { style: 'thin' },
             left: { style: 'thin' },
             bottom: { style: 'thin' },
             right: { style: 'thin' }
           };
-          
-          if (index % 2 === 0) {
-            cell.fill = {
-              type: 'pattern',
-              pattern: 'solid',
-              fgColor: { argb: 'FFF2F2F2' }
-            };
-          }
-          
-          if (cellIndex === 1 && typeof amount === 'number') {
-            cell.numFmt = '#,##0.00';
-          }
         });
-        
-        // Bold for important rows
-        if (index === 2 || index === 3) {
-          summarySheet.getCell(`A${rowNum}`).font = { bold: true };
-          summarySheet.getCell(`B${rowNum}`).font = { bold: true };
-          summarySheet.getCell(`C${rowNum}`).font = { bold: true };
-        }
-      });
-
-      // ========== BRANCH-WISE SUMMARY ==========
-      const branchStartRow = financialHeaderRow + financialData.length + 3;
-
-      // Branch Summary Title
-      summarySheet.mergeCells(`A${branchStartRow}:C${branchStartRow}`);
-      const branchTitleCell = summarySheet.getCell(`A${branchStartRow}`);
-      branchTitleCell.value = 'BRANCH-WISE GC SUMMARY';
-      branchTitleCell.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
-      branchTitleCell.fill = {
-        type: 'pattern',
-        pattern: 'solid',
-        fgColor: { argb: 'FF2E75B5' }
-      };
-      branchTitleCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-      // Branch Summary Headers
-      const branchHeaders = ['Branch Name', 'Total GC Received', 'Percentage of Total GC'];
-      const branchHeaderRow = branchStartRow + 1;
-      branchHeaders.forEach((header, colIndex) => {
-        const cell = summarySheet.getCell(`${String.fromCharCode(65 + colIndex)}${branchHeaderRow}`);
-        cell.value = header;
-        cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        cell.fill = {
-          type: 'pattern',
-          pattern: 'solid',
-          fgColor: { argb: 'FF4F81BD' }
-        };
-        cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        cell.border = {
-          top: { style: 'thin' },
-          left: { style: 'thin' },
-          bottom: { style: 'thin' },
-          right: { style: 'thin' }
-        };
-      });
-
-      // Group by branch
-      const branchSummary = filteredLedgerEntries.reduce((acc, entry) => {
-        const branchName = entry.booking?.branch?.name || 'Unknown Branch';
-        
-        if (!acc[branchName]) {
-          acc[branchName] = {
-            totalGC: 0,
-            count: 0
-          };
-        }
-        
-        acc[branchName].totalGC += entry.gcAmount || 0;
-        acc[branchName].count++;
-        return acc;
-      }, {});
-
-      // Add branch summary data
-      Object.entries(branchSummary).forEach(([branchName, data], index) => {
-        const rowNum = branchHeaderRow + 1 + index;
-        
-        const percentage = totalGCReceived > 0 ? `${((data.totalGC / totalGCReceived) * 100).toFixed(2)}%` : '0%';
-        
-        summarySheet.getCell(`A${rowNum}`).value = branchName;
-        summarySheet.getCell(`B${rowNum}`).value = data.totalGC;
-        summarySheet.getCell(`C${rowNum}`).value = percentage;
-        
-        // Style
-        [summarySheet.getCell(`A${rowNum}`), summarySheet.getCell(`B${rowNum}`), summarySheet.getCell(`C${rowNum}`)].forEach((cell, cellIndex) => {
-          cell.alignment = { 
-            horizontal: cellIndex === 0 ? 'left' : 'right',
-            vertical: 'middle'
-          };
-          cell.border = {
-            top: { style: 'thin' },
-            left: { style: 'thin' },
-            bottom: { style: 'thin' },
-            right: { style: 'thin' }
-          };
+  
+        const financialData = [
+          ['Total Amount Paid', totalAmount],
+          ['Total GC Amount', totalGCAmount],
+          ['Total GC Amount Received', totalGCReceived],
+          ['GC Percentage of Total', totalAmount > 0 ? `${((totalGCAmount / totalAmount) * 100).toFixed(2)}%` : '0%']
+        ];
+  
+        financialData.forEach(([description, amount], index) => {
+          const rowNum = financialHeaderRow + 1 + index;
           
-          if (index % 2 === 0) {
-            cell.fill = {
-              type: 'pattern',
-              pattern: 'solid',
-              fgColor: { argb: 'FFF2F2F2' }
+          summarySheet.getCell(`A${rowNum}`).value = description;
+          summarySheet.getCell(`B${rowNum}`).value = typeof amount === 'number' ? amount : amount;
+          summarySheet.getCell(`C${rowNum}`).value = index === 3 ? amount : totalAmount > 0 ? `${((amount / totalAmount) * 100).toFixed(2)}%` : '0%';
+          
+          [summarySheet.getCell(`A${rowNum}`), summarySheet.getCell(`B${rowNum}`), summarySheet.getCell(`C${rowNum}`)].forEach((cell, cellIndex) => {
+            cell.alignment = { 
+              horizontal: cellIndex === 0 ? 'left' : 'right',
+              vertical: 'middle'
             };
-          }
-          
-          if (cellIndex === 1) {
-            cell.numFmt = '#,##0.00';
-          }
-        });
-      });
-
-      // ========== MODEL TYPE SUMMARY ==========
-      const modelTypeStartRow = branchHeaderRow + Object.keys(branchSummary).length + 3;
-
-      // Model Type Summary Title
-      summarySheet.mergeCells(`A${modelTypeStartRow}:C${modelTypeStartRow}`);
-      const modelTypeTitleCell = summarySheet.getCell(`A${modelTypeStartRow}`);
-      modelTypeTitleCell.value = 'MODEL TYPE SUMMARY';
-      modelTypeTitleCell.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
-      modelTypeTitleCell.fill = {
-        type: 'pattern',
-        pattern: 'solid',
-        fgColor: { argb: 'FF2E75B5' }
-      };
-      modelTypeTitleCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-      // Model Type Summary Headers
-      const modelTypeHeaders = ['Model Type', 'Total GC Received', 'Percentage of Total GC'];
-      const modelTypeHeaderRow = modelTypeStartRow + 1;
-      modelTypeHeaders.forEach((header, colIndex) => {
-        const cell = summarySheet.getCell(`${String.fromCharCode(65 + colIndex)}${modelTypeHeaderRow}`);
-        cell.value = header;
-        cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        cell.fill = {
-          type: 'pattern',
-          pattern: 'solid',
-          fgColor: { argb: 'FF4F81BD' }
-        };
-        cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        cell.border = {
-          top: { style: 'thin' },
-          left: { style: 'thin' },
-          bottom: { style: 'thin' },
-          right: { style: 'thin' }
-        };
-      });
-
-      // Group by model type
-      const modelTypeSummary = filteredLedgerEntries.reduce((acc, entry) => {
-        const modelTypeValue = entry.booking?.model?.model_type || 'UNKNOWN';
-        
-        if (!acc[modelTypeValue]) {
-          acc[modelTypeValue] = {
-            totalGC: 0,
-            count: 0
-          };
-        }
-        
-        acc[modelTypeValue].totalGC += entry.gcAmount || 0;
-        acc[modelTypeValue].count++;
-        return acc;
-      }, {});
-
-      // Add model type summary data
-      Object.entries(modelTypeSummary).forEach(([modelType, data], index) => {
-        const rowNum = modelTypeHeaderRow + 1 + index;
-        
-        const percentage = totalGCReceived > 0 ? `${((data.totalGC / totalGCReceived) * 100).toFixed(2)}%` : '0%';
-        
-        summarySheet.getCell(`A${rowNum}`).value = modelType;
-        summarySheet.getCell(`B${rowNum}`).value = data.totalGC;
-        summarySheet.getCell(`C${rowNum}`).value = percentage;
-        
-        // Style
-        [summarySheet.getCell(`A${rowNum}`), summarySheet.getCell(`B${rowNum}`), summarySheet.getCell(`C${rowNum}`)].forEach((cell, cellIndex) => {
-          cell.alignment = { 
-            horizontal: cellIndex === 0 ? 'left' : 'right',
-            vertical: 'middle'
-          };
-          cell.border = {
-            top: { style: 'thin' },
-            left: { style: 'thin' },
-            bottom: { style: 'thin' },
-            right: { style: 'thin' }
-          };
-          
-          if (index % 2 === 0) {
-            cell.fill = {
-              type: 'pattern',
-              pattern: 'solid',
-              fgColor: { argb: 'FFF2F2F2' }
+            cell.border = {
+              top: { style: 'thin' },
+              left: { style: 'thin' },
+              bottom: { style: 'thin' },
+              right: { style: 'thin' }
             };
-          }
-          
-          if (cellIndex === 1) {
-            cell.numFmt = '#,##0.00';
-          }
-        });
-      });
-
-      // Set response headers for file download
-      const fileName = `gc_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
-      
-      res.setHeader(
-        'Content-Type',
-        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-      );
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="${fileName}"`
-      );
-
-      // Write to response
-      await workbook.xlsx.write(res);
-      res.end();
-
-    } else {
-      // ========== RETURN JSON FORMAT ==========
-      const formattedEntries = filteredLedgerEntries.map((entry, index) => {
-        let financierName = '';
-        if (entry.booking?.payment?.type === 'FINANCE' && entry.booking?.payment?.financer) {
-          financierName = entry.booking.payment.financer.name || '';
-        }
-
-        return {
-          sno: index + 1,
-          receiptDate: entry.receiptDate,
-          formattedDate: entry.receiptDate ? moment(entry.receiptDate).format('DD/MM/YYYY') : '',
-          bookingNumber: entry.booking?.bookingNumber || '',
-          branchName: entry.booking?.branch?.name || '',
-          customerName: entry.booking?.customerDetails?.name || '',
-          model: entry.booking?.model?.model_name || '',
-          modelType: entry.booking?.model?.model_type || '', // ADDED: Model Type
-          financierName: financierName,
-          totalAmount: entry.amount || 0,
-          gcAmount: entry.gcAmount || 0,
-          gcAmountReceived: entry.gcAmount || 0,
-          receiptNumber: entry.receiptNumber || '',
-          transactionReference: entry.transactionReference || '',
-          receivedBy: entry.receivedBy?.name || '',
-          bookingId: entry.booking?._id,
-          financierId: entry.booking?.payment?.financer?._id
-        };
-      });
-
-      // Calculate overall totals
-      const totals = {
-        totalAmount: filteredLedgerEntries.reduce((sum, entry) => sum + (entry.amount || 0), 0),
-        totalGCAmount: filteredLedgerEntries.reduce((sum, entry) => sum + (entry.gcAmount || 0), 0),
-        totalGCReceived: filteredLedgerEntries.reduce((sum, entry) => sum + (entry.gcAmount || 0), 0),
-        gcPercentage: 0
-      };
-      
-      totals.gcPercentage = totals.totalAmount > 0 ? (totals.totalGCAmount / totals.totalAmount) * 100 : 0;
-
-      // Branch-wise summary
-      const branchSummary = filteredLedgerEntries.reduce((acc, entry) => {
-        const branchName = entry.booking?.branch?.name || 'Unknown Branch';
-        
-        if (!acc[branchName]) {
-          acc[branchName] = {
-            branchName: branchName,
-            totalGC: 0,
-            totalGCReceived: 0,
-            count: 0,
-            totalAmount: 0
-          };
-        }
-        
-        acc[branchName].totalGC += entry.gcAmount || 0;
-        acc[branchName].totalGCReceived += entry.gcAmount || 0;
-        acc[branchName].totalAmount += entry.amount || 0;
-        acc[branchName].count++;
-        return acc;
-      }, {});
-
-      // Convert to array and calculate percentages
-      const branchSummaryArray = Object.values(branchSummary).map(item => ({
-        ...item,
-        percentageOfTotalGC: totals.totalGCReceived > 0 ? (item.totalGC / totals.totalGCReceived) * 100 : 0,
-        percentageOfTotalAmount: totals.totalAmount > 0 ? (item.totalAmount / totals.totalAmount) * 100 : 0
-      }));
-
-      // Model Type wise summary
-      const modelTypeSummary = filteredLedgerEntries.reduce((acc, entry) => {
-        const modelType = entry.booking?.model?.model_type || 'UNKNOWN';
-        
-        if (!acc[modelType]) {
-          acc[modelType] = {
-            modelType: modelType,
-            totalGC: 0,
-            totalGCReceived: 0,
-            count: 0,
-            totalAmount: 0
-          };
-        }
-        
-        acc[modelType].totalGC += entry.gcAmount || 0;
-        acc[modelType].totalGCReceived += entry.gcAmount || 0;
-        acc[modelType].totalAmount += entry.amount || 0;
-        acc[modelType].count++;
-        return acc;
-      }, {});
-
-      // Convert to array
-      const modelTypeSummaryArray = Object.values(modelTypeSummary).map(item => ({
-        ...item,
-        percentageOfTotalGC: totals.totalGCReceived > 0 ? (item.totalGC / totals.totalGCReceived) * 100 : 0,
-        percentageOfTotalAmount: totals.totalAmount > 0 ? (item.totalAmount / totals.totalAmount) * 100 : 0
-      }));
-
-      // Financier-wise summary
-      const financerSummary = filteredLedgerEntries.reduce((acc, entry) => {
-        let financierName = 'Unknown';
-        let financierId = null;
-        
-        if (entry.booking?.payment?.type === 'FINANCE' && entry.booking?.payment?.financer) {
-          financierName = entry.booking.payment.financer.name || 'Unknown';
-          financierId = entry.booking.payment.financer._id;
-        }
-        
-        const key = financierId ? `${financierName}_${financierId}` : financierName;
-        
-        if (!acc[key]) {
-          acc[key] = {
-            financierName: financierName,
-            financierId: financierId,
-            totalGC: 0,
-            totalGCReceived: 0,
-            count: 0,
-            totalAmount: 0
-          };
-        }
-        
-        acc[key].totalGC += entry.gcAmount || 0;
-        acc[key].totalGCReceived += entry.gcAmount || 0;
-        acc[key].totalAmount += entry.amount || 0;
-        acc[key].count++;
-        return acc;
-      }, {});
-
-      // Convert to array
-      const financerSummaryArray = Object.values(financerSummary).map(item => ({
-        ...item,
-        percentageOfTotalGC: totals.totalGCReceived > 0 ? (item.totalGC / totals.totalGCReceived) * 100 : 0,
-        percentageOfTotalAmount: totals.totalAmount > 0 ? (item.totalAmount / totals.totalAmount) * 100 : 0
-      }));
-
-      res.status(200).json({
-        success: true,
-        count: filteredLedgerEntries.length,
-        totals: totals,
-        data: formattedEntries,
-        summary: {
-          byBranch: branchSummaryArray,
-          byModelType: modelTypeSummaryArray, // ADDED: Model Type summary
-          byFinancer: financerSummaryArray,
-          dateRange: {
-            start: startDate,
-            end: endDate,
-            formatted: startDate && endDate ? 
-              `${moment(startDate).format('DD/MM/YYYY')} to ${moment(endDate).format('DD/MM/YYYY')}` : 
-              'All Dates'
-          }
-        },
-        // ========== DROPDOWN DATA FOR FRONTEND ==========
-        availableBranches: availableBranches,
-        userAccessInfo: {
-          hasAllBranchesAccess: hasAllBranchesAccess,
-          branchAccess: branchAccess,
-          accessibleBranchesCount: user.accessibleBranches?.length || 0,
-          userBranch: user.branch ? {
-            _id: user.branch._id,
-            name: user.branch.name
-          } : null
-        },
-        filters: {
-          branchId: branchId,
-          startDate: startDate,
-          endDate: endDate,
-          financerId: financerId,
-          modelType: modelType // ADDED: Model type filter
-        }
-      });
-    }
-
-  } catch (error) {
-    console.error('Error generating GC report:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Error generating GC report',
-      error: error.message,
-      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
-    });
-  }
-};
-
-
-exports.generateFieldBasedOutstandingReport = async (req, res) => {
-  try {
-    const { 
-      branchId, 
-      status,
-      minBalance,
-      maxBalance,
-      modelType,
-      format = 'excel' 
-    } = req.query;
-
-    const filter = {};
-    const userId = req.user.id;
-    
-    const user = await User.findById(userId)
-      .select('-otp -otpExpires -emailOtp -emailOtpExpires -password')
-      .populate({ path: 'roles', select: 'name isSuperAdmin permissionsCount' })
-      .populate('branch')
-      .populate({
-        path: 'accessibleBranches',
-        model: 'Branch',
-        select: '_id name address city state pincode phone email is_active logo1'
-      })
-      .lean();
-
-    if (!user) {
-      return res.status(404).json({ success: false, message: 'User not found' });
-    }
-
-    console.log(`👤 User: ${user.name} (${user.email})`);
-    console.log(`🏢 User's branch: ${user.branch?.name || 'None'}`);
-    console.log(`🔑 Branch Access Type: ${user.branchAccess || 'OWN'}`);
-    console.log(`🏢 Accessible Branches: ${user.accessibleBranches?.length || 0}`);
-    
-    const userRoles = user.roles || [];
-    const isActualSuperAdmin = userRoles.some(role => role.name === "SUPERADMIN") || false;
-    const isSuperAdminFlag = userRoles.some(role => role.isSuperAdmin === true) || false;
-    const branchAccess = user.branchAccess || 'OWN';
-    
-    let hasAllBranchesAccess = false;
-    if (isActualSuperAdmin) {
-      hasAllBranchesAccess = true;
-      console.log('User is SUPERADMIN - has access to all branches');
-    } else if (branchAccess === 'ALL') {
-      hasAllBranchesAccess = true;
-      console.log('User has ALL branch access permission');
-    } else if (isSuperAdminFlag) {
-      hasAllBranchesAccess = true;
-      console.log('User is ADMIN/GM - has access to all branches');
-    } else {
-      console.log('User has restricted branch access');
-    }
-
-    // ========== GET AVAILABLE BRANCHES FOR DROPDOWN ==========
-    let availableBranches = [];
-    
-    if (hasAllBranchesAccess) {
-      availableBranches = await Branch.find({ is_active: true })
-        .select('_id name address city')
-        .sort({ name: 1 })
-        .lean();
-      console.log(`✅ Fetched ${availableBranches.length} total branches for dropdown`);
-    } else if (branchAccess === 'ASSIGNED' && user.accessibleBranches) {
-      availableBranches = user.accessibleBranches.map(branch => ({
-        _id: branch._id,
-        name: branch.name,
-        address: branch.address,
-        city: branch.city
-      })).sort((a, b) => a.name.localeCompare(b.name));
-      console.log(`✅ Using ${availableBranches.length} assigned branches for dropdown`);
-    } else if (user.branch) {
-      availableBranches = [{
-        _id: user.branch._id,
-        name: user.branch.name,
-        address: user.branch.address,
-        city: user.branch.city
-      }];
-      console.log('✅ Using only own branch for dropdown');
-    }
-    
-    if (availableBranches.length > 1) {
-      availableBranches.unshift({ _id: 'all', name: 'All Branches', address: '', city: '' });
-      console.log('✅ Added "All Branches" option to dropdown');
-    }
-
-    // ========== APPLY BRANCH FILTER ==========
-    if (!hasAllBranchesAccess) {
-      if (branchAccess === 'ASSIGNED' && user.accessibleBranches && user.accessibleBranches.length > 0) {
-        const accessibleBranchIds = user.accessibleBranches.map(branch => branch._id);
-        console.log(`User has access to ${accessibleBranchIds.length} assigned branches`);
-        
-        if (branchId) {
-          if (branchId === 'all') {
-            filter.branch = { $in: accessibleBranchIds };
-            console.log('✅ Showing all accessible branches');
-          } else {
-            const requestedBranchId = new mongoose.Types.ObjectId(branchId);
-            const hasAccess = accessibleBranchIds.some(id => 
-              id.toString() === requestedBranchId.toString()
-            );
-            if (!hasAccess) {
-              return res.status(403).json({ success: false, message: 'You do not have access to this branch' });
+            
+            if (index % 2 === 0) {
+              cell.fill = {
+                type: 'pattern',
+                pattern: 'solid',
+                fgColor: { argb: 'FFF2F2F2' }
+              };
             }
-            filter.branch = requestedBranchId;
-            console.log(`✅ Filtering by branch: ${branchId}`);
+            
+            if (cellIndex === 1 && typeof amount === 'number') {
+              cell.numFmt = '#,##0.00';
+            }
+          });
+          
+          if (index === 2 || index === 3) {
+            summarySheet.getCell(`A${rowNum}`).font = { bold: true };
+            summarySheet.getCell(`B${rowNum}`).font = { bold: true };
+            summarySheet.getCell(`C${rowNum}`).font = { bold: true };
           }
-        } else {
-          filter.branch = { $in: accessibleBranchIds };
-          console.log('✅ Showing all accessible branches (no branch filter)');
-        }
+        });
+  
+        const branchStartRow = financialHeaderRow + financialData.length + 3;
+  
+        summarySheet.mergeCells(`A${branchStartRow}:C${branchStartRow}`);
+        const branchTitleCell = summarySheet.getCell(`A${branchStartRow}`);
+        branchTitleCell.value = 'BRANCH-WISE GC SUMMARY';
+        branchTitleCell.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
+        branchTitleCell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FF2E75B5' }
+        };
+        branchTitleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  
+        const branchHeaders = ['Branch Name', 'Total GC Received', 'Percentage of Total GC'];
+        const branchHeaderRow = branchStartRow + 1;
+        branchHeaders.forEach((header, colIndex) => {
+          const cell = summarySheet.getCell(`${String.fromCharCode(65 + colIndex)}${branchHeaderRow}`);
+          cell.value = header;
+          cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: 'FF4F81BD' }
+          };
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          cell.border = {
+            top: { style: 'thin' },
+            left: { style: 'thin' },
+            bottom: { style: 'thin' },
+            right: { style: 'thin' }
+          };
+        });
+  
+        const branchSummary = filteredLedgerEntries.reduce((acc, entry) => {
+          const branchName = entry.booking?.branch?.name || 'Unknown Branch';
+          
+          if (!acc[branchName]) {
+            acc[branchName] = {
+              totalGC: 0,
+              count: 0
+            };
+          }
+          
+          acc[branchName].totalGC += entry.gcAmount || 0;
+          acc[branchName].count++;
+          return acc;
+        }, {});
+  
+        Object.entries(branchSummary).forEach(([branchName, data], index) => {
+          const rowNum = branchHeaderRow + 1 + index;
+          
+          const percentage = totalGCReceived > 0 ? `${((data.totalGC / totalGCReceived) * 100).toFixed(2)}%` : '0%';
+          
+          summarySheet.getCell(`A${rowNum}`).value = branchName;
+          summarySheet.getCell(`B${rowNum}`).value = data.totalGC;
+          summarySheet.getCell(`C${rowNum}`).value = percentage;
+          
+          [summarySheet.getCell(`A${rowNum}`), summarySheet.getCell(`B${rowNum}`), summarySheet.getCell(`C${rowNum}`)].forEach((cell, cellIndex) => {
+            cell.alignment = { 
+              horizontal: cellIndex === 0 ? 'left' : 'right',
+              vertical: 'middle'
+            };
+            cell.border = {
+              top: { style: 'thin' },
+              left: { style: 'thin' },
+              bottom: { style: 'thin' },
+              right: { style: 'thin' }
+            };
+            
+            if (index % 2 === 0) {
+              cell.fill = {
+                type: 'pattern',
+                pattern: 'solid',
+                fgColor: { argb: 'FFF2F2F2' }
+              };
+            }
+            
+            if (cellIndex === 1) {
+              cell.numFmt = '#,##0.00';
+            }
+          });
+        });
+  
+        const modelTypeStartRow = branchHeaderRow + Object.keys(branchSummary).length + 3;
+  
+        summarySheet.mergeCells(`A${modelTypeStartRow}:C${modelTypeStartRow}`);
+        const modelTypeTitleCell = summarySheet.getCell(`A${modelTypeStartRow}`);
+        modelTypeTitleCell.value = 'MODEL TYPE SUMMARY';
+        modelTypeTitleCell.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
+        modelTypeTitleCell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FF2E75B5' }
+        };
+        modelTypeTitleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  
+        const modelTypeHeaders = ['Model Type', 'Total GC Received', 'Percentage of Total GC'];
+        const modelTypeHeaderRow = modelTypeStartRow + 1;
+        modelTypeHeaders.forEach((header, colIndex) => {
+          const cell = summarySheet.getCell(`${String.fromCharCode(65 + colIndex)}${modelTypeHeaderRow}`);
+          cell.value = header;
+          cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: 'FF4F81BD' }
+          };
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          cell.border = {
+            top: { style: 'thin' },
+            left: { style: 'thin' },
+            bottom: { style: 'thin' },
+            right: { style: 'thin' }
+          };
+        });
+  
+        const modelTypeSummary = filteredLedgerEntries.reduce((acc, entry) => {
+          const modelTypeValue = entry.booking?.model?.model_type || entry.booking?.model?.type || 'UNKNOWN';
+          
+          if (!acc[modelTypeValue]) {
+            acc[modelTypeValue] = {
+              totalGC: 0,
+              count: 0
+            };
+          }
+          
+          acc[modelTypeValue].totalGC += entry.gcAmount || 0;
+          acc[modelTypeValue].count++;
+          return acc;
+        }, {});
+  
+        Object.entries(modelTypeSummary).forEach(([modelTypeValue, data], index) => {
+          const rowNum = modelTypeHeaderRow + 1 + index;
+          
+          const percentage = totalGCReceived > 0 ? `${((data.totalGC / totalGCReceived) * 100).toFixed(2)}%` : '0%';
+          
+          summarySheet.getCell(`A${rowNum}`).value = modelTypeValue;
+          summarySheet.getCell(`B${rowNum}`).value = data.totalGC;
+          summarySheet.getCell(`C${rowNum}`).value = percentage;
+          
+          [summarySheet.getCell(`A${rowNum}`), summarySheet.getCell(`B${rowNum}`), summarySheet.getCell(`C${rowNum}`)].forEach((cell, cellIndex) => {
+            cell.alignment = { 
+              horizontal: cellIndex === 0 ? 'left' : 'right',
+              vertical: 'middle'
+            };
+            cell.border = {
+              top: { style: 'thin' },
+              left: { style: 'thin' },
+              bottom: { style: 'thin' },
+              right: { style: 'thin' }
+            };
+            
+            if (index % 2 === 0) {
+              cell.fill = {
+                type: 'pattern',
+                pattern: 'solid',
+                fgColor: { argb: 'FFF2F2F2' }
+              };
+            }
+            
+            if (cellIndex === 1) {
+              cell.numFmt = '#,##0.00';
+            }
+          });
+        });
+  
+        const fileName = `gc_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
+        
+        res.setHeader(
+          'Content-Type',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        );
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${fileName}"`
+        );
+  
+        await workbook.xlsx.write(res);
+        res.end();
+  
       } else {
-        console.log('User has only OWN branch access');
-        if (user.branch && user.branch._id) {
-          filter.branch = user.branch._id;
-          console.log(`✅ Filtering by own branch: ${user.branch._id}`);
-        } else {
-          return res.status(403).json({ success: false, message: 'You do not have access to any branch' });
-        }
+        const formattedEntries = filteredLedgerEntries.map((entry, index) => {
+          let financierName = '';
+          if (entry.booking?.payment?.type === 'FINANCE' && entry.booking?.payment?.financer) {
+            financierName = entry.booking.payment.financer.name || '';
+          }
+  
+          return {
+            sno: index + 1,
+            receiptDate: entry.receiptDate,
+            formattedDate: entry.receiptDate ? moment(entry.receiptDate).format('DD/MM/YYYY') : '',
+            bookingNumber: entry.booking?.bookingNumber || '',
+            branchName: entry.booking?.branch?.name || '',
+            customerName: entry.booking?.customerDetails?.name || '',
+            model: entry.booking?.model?.model_name || '',
+            modelType: entry.booking?.model?.model_type || entry.booking?.model?.type || '',
+            financierName: financierName,
+            totalAmount: entry.amount || 0,
+            gcAmount: entry.gcAmount || 0,
+            gcAmountReceived: entry.gcAmount || 0,
+            receiptNumber: entry.receiptNumber || '',
+            transactionReference: entry.transactionReference || '',
+            receivedBy: entry.receivedBy?.name || '',
+            bookingId: entry.booking?._id,
+            financierId: entry.booking?.payment?.financer?._id
+          };
+        });
+  
+        const totals = {
+          totalAmount: filteredLedgerEntries.reduce((sum, entry) => sum + (entry.amount || 0), 0),
+          totalGCAmount: filteredLedgerEntries.reduce((sum, entry) => sum + (entry.gcAmount || 0), 0),
+          totalGCReceived: filteredLedgerEntries.reduce((sum, entry) => sum + (entry.gcAmount || 0), 0),
+          gcPercentage: 0
+        };
+        
+        totals.gcPercentage = totals.totalAmount > 0 ? (totals.totalGCAmount / totals.totalAmount) * 100 : 0;
+  
+        const branchSummary = filteredLedgerEntries.reduce((acc, entry) => {
+          const branchName = entry.booking?.branch?.name || 'Unknown Branch';
+          
+          if (!acc[branchName]) {
+            acc[branchName] = {
+              branchName: branchName,
+              totalGC: 0,
+              totalGCReceived: 0,
+              count: 0,
+              totalAmount: 0
+            };
+          }
+          
+          acc[branchName].totalGC += entry.gcAmount || 0;
+          acc[branchName].totalGCReceived += entry.gcAmount || 0;
+          acc[branchName].totalAmount += entry.amount || 0;
+          acc[branchName].count++;
+          return acc;
+        }, {});
+  
+        const branchSummaryArray = Object.values(branchSummary).map(item => ({
+          ...item,
+          percentageOfTotalGC: totals.totalGCReceived > 0 ? (item.totalGC / totals.totalGCReceived) * 100 : 0,
+          percentageOfTotalAmount: totals.totalAmount > 0 ? (item.totalAmount / totals.totalAmount) * 100 : 0
+        }));
+  
+        const modelTypeSummary = filteredLedgerEntries.reduce((acc, entry) => {
+          const modelTypeValue = entry.booking?.model?.model_type || entry.booking?.model?.type || 'UNKNOWN';
+          
+          if (!acc[modelTypeValue]) {
+            acc[modelTypeValue] = {
+              modelType: modelTypeValue,
+              totalGC: 0,
+              totalGCReceived: 0,
+              count: 0,
+              totalAmount: 0
+            };
+          }
+          
+          acc[modelTypeValue].totalGC += entry.gcAmount || 0;
+          acc[modelTypeValue].totalGCReceived += entry.gcAmount || 0;
+          acc[modelTypeValue].totalAmount += entry.amount || 0;
+          acc[modelTypeValue].count++;
+          return acc;
+        }, {});
+  
+        const modelTypeSummaryArray = Object.values(modelTypeSummary).map(item => ({
+          ...item,
+          percentageOfTotalGC: totals.totalGCReceived > 0 ? (item.totalGC / totals.totalGCReceived) * 100 : 0,
+          percentageOfTotalAmount: totals.totalAmount > 0 ? (item.totalAmount / totals.totalAmount) * 100 : 0
+        }));
+  
+        const financerSummary = filteredLedgerEntries.reduce((acc, entry) => {
+          let financierName = 'Unknown';
+          let financierId = null;
+          
+          if (entry.booking?.payment?.type === 'FINANCE' && entry.booking?.payment?.financer) {
+            financierName = entry.booking.payment.financer.name || 'Unknown';
+            financierId = entry.booking.payment.financer._id;
+          }
+          
+          const key = financierId ? `${financierName}_${financierId}` : financierName;
+          
+          if (!acc[key]) {
+            acc[key] = {
+              financierName: financierName,
+              financierId: financierId,
+              totalGC: 0,
+              totalGCReceived: 0,
+              count: 0,
+              totalAmount: 0
+            };
+          }
+          
+          acc[key].totalGC += entry.gcAmount || 0;
+          acc[key].totalGCReceived += entry.gcAmount || 0;
+          acc[key].totalAmount += entry.amount || 0;
+          acc[key].count++;
+          return acc;
+        }, {});
+  
+        const financerSummaryArray = Object.values(financerSummary).map(item => ({
+          ...item,
+          percentageOfTotalGC: totals.totalGCReceived > 0 ? (item.totalGC / totals.totalGCReceived) * 100 : 0,
+          percentageOfTotalAmount: totals.totalAmount > 0 ? (item.totalAmount / totals.totalAmount) * 100 : 0
+        }));
+  
+        res.status(200).json({
+          success: true,
+          count: filteredLedgerEntries.length,
+          totals: totals,
+          data: formattedEntries,
+          summary: {
+            byBranch: branchSummaryArray,
+            byModelType: modelTypeSummaryArray,
+            byFinancer: financerSummaryArray,
+            dateRange: {
+              start: startDate,
+              end: endDate,
+              formatted: startDate && endDate ? 
+                `${moment(startDate).format('DD/MM/YYYY')} to ${moment(endDate).format('DD/MM/YYYY')}` : 
+                'All Dates'
+            }
+          },
+          availableBranches: availableBranches,
+          userAccessInfo: {
+            hasAllBranchesAccess: hasAllBranchesAccess,
+            branchAccess: branchAccess,
+            accessibleBranchesCount: user.accessibleBranches?.length || 0,
+            userBranch: user.branch ? {
+              _id: user.branch._id,
+              name: user.branch.name
+            } : null
+          },
+          filters: {
+            branchId: branchId,
+            startDate: startDate,
+            endDate: endDate,
+            financerId: financerId,
+            modelType: modelType
+          }
+        });
       }
-    } else {
-      if (branchId) {
-        if (branchId === 'all') {
-          console.log('✅ Showing ALL branches (SUPERADMIN/ADMIN with "All" selected)');
-        } else {
-          filter.branch = new mongoose.Types.ObjectId(branchId);
-          console.log(`✅ Filtering by branch: ${branchId}`);
+  
+    } catch (error) {
+      console.error('Error generating GC report:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Error generating GC report',
+        error: error.message,
+        stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
+      });
+    }
+  };
+
+  exports.generateFieldBasedOutstandingReport = async (req, res) => {
+    try {
+        const { 
+            branchId, 
+            status,
+            minBalance,
+            maxBalance,
+            modelType,
+            format = 'excel' 
+        } = req.query;
+
+        const filter = {};
+        const userId = req.user.id;
+        
+        const user = await User.findById(userId)
+            .select('-otp -otpExpires -emailOtp -emailOtpExpires -password')
+            .populate({ path: 'roles', select: 'name isSuperAdmin permissionsCount' })
+            .populate('branch')
+            .populate({
+                path: 'accessibleBranches',
+                model: 'Branch',
+                select: '_id name address city state pincode phone email is_active logo1'
+            })
+            .lean();
+
+        if (!user) {
+            return res.status(404).json({ success: false, message: 'User not found' });
         }
-      } else {
-        console.log('✅ Showing ALL branches (no branch filter)');
-      }
-    }
 
-    // ========== STATUS FILTER ==========
-    if (status) {
-      filter.status = status;
-    } else {
-      filter.status = { $nin: ['CANCELLED', 'COMPLETED', 'CANCELLED_APPROVE', 'CANCELLED_REJECTED'] };
-    }
+        console.log(`👤 User: ${user.name} (${user.email})`);
+        console.log(`🏢 User's branch: ${user.branch?.name || 'None'}`);
+        console.log(`🔑 Branch Access Type: ${user.branchAccess || 'OWN'}`);
+        console.log(`🏢 Accessible Branches: ${user.accessibleBranches?.length || 0}`);
+        
+        const userRoles = user.roles || [];
+        const isActualSuperAdmin = userRoles.some(role => role.name === "SUPERADMIN") || false;
+        const isSuperAdminFlag = userRoles.some(role => role.isSuperAdmin === true) || false;
+        const branchAccess = user.branchAccess || 'OWN';
+        
+        let hasAllBranchesAccess = false;
+        if (isActualSuperAdmin) {
+            hasAllBranchesAccess = true;
+            console.log('User is SUPERADMIN - has access to all branches');
+        } else if (branchAccess === 'ALL') {
+            hasAllBranchesAccess = true;
+            console.log('User has ALL branch access permission');
+        } else if (isSuperAdminFlag) {
+            hasAllBranchesAccess = true;
+            console.log('User is ADMIN/GM - has access to all branches');
+        } else {
+            console.log('User has restricted branch access');
+        }
 
-    console.log('Outstanding Report Filter:', JSON.stringify(filter, null, 2));
+        // ========== GET AVAILABLE BRANCHES FOR DROPDOWN ==========
+        let availableBranches = [];
+        
+        if (hasAllBranchesAccess) {
+            availableBranches = await Branch.find({ is_active: true })
+                .select('_id name address city')
+                .sort({ name: 1 })
+                .lean();
+            console.log(`✅ Fetched ${availableBranches.length} total branches for dropdown`);
+        } else if (branchAccess === 'ASSIGNED' && user.accessibleBranches && user.accessibleBranches.length > 0) {
+            availableBranches = user.accessibleBranches.map(branch => ({
+                _id: branch._id,
+                name: branch.name,
+                address: branch.address,
+                city: branch.city
+            })).sort((a, b) => a.name.localeCompare(b.name));
+            console.log(`✅ Using ${availableBranches.length} assigned branches for dropdown`);
+        } else if (user.branch) {
+            availableBranches = [{
+                _id: user.branch._id,
+                name: user.branch.name,
+                address: user.branch.address,
+                city: user.branch.city
+            }];
+            console.log('✅ Using only own branch for dropdown');
+        }
+        
+        if (availableBranches.length > 1) {
+            availableBranches.unshift({ _id: 'all', name: 'All Branches', address: '', city: '' });
+            console.log('✅ Added "All Branches" option to dropdown');
+        }
 
-    // ========== FETCH BOOKINGS ==========
-    const bookingsQuery = Booking.find(filter)
-      .populate('model', 'model_name type')
-      .populate('color', 'name')
-      .populate('branch', 'name')
-      .populate('subdealer', 'name') // ✅ Populate subdealer
-      .populate('salesExecutive', 'name')
-      .populate('subdealerUser', 'name') // ✅ Populate subdealer user
-      .populate({ path: 'payment.financer', select: 'name' })
-      .populate({
-        path: 'vehicleRef',
-        select: 'chassisNumber allocationHistory inwardDate',
-        model: 'Vehicle'
-      })
-      .sort({ createdAt: -1 });
+        // ========== APPLY BRANCH FILTER ==========
+        if (!hasAllBranchesAccess) {
+            if (branchAccess === 'ASSIGNED' && user.accessibleBranches && user.accessibleBranches.length > 0) {
+                const accessibleBranchIds = user.accessibleBranches.map(branch => branch._id);
+                console.log(`User has access to ${accessibleBranchIds.length} assigned branches`);
+                
+                if (branchId) {
+                    if (branchId === 'all') {
+                        filter.branch = { $in: accessibleBranchIds };
+                        console.log('✅ Showing all accessible branches');
+                    } else {
+                        const requestedBranchId = new mongoose.Types.ObjectId(branchId);
+                        const hasAccess = accessibleBranchIds.some(id => 
+                            id.toString() === requestedBranchId.toString()
+                        );
+                        if (!hasAccess) {
+                            return res.status(403).json({ 
+                                success: false, 
+                                message: 'You do not have access to this branch' 
+                            });
+                        }
+                        filter.branch = requestedBranchId;
+                        console.log(`✅ Filtering by branch: ${branchId}`);
+                    }
+                } else {
+                    filter.branch = { $in: accessibleBranchIds };
+                    console.log('✅ Showing all accessible branches (no branch filter)');
+                }
+            } else {
+                console.log('User has only OWN branch access');
+                if (user.branch && user.branch._id) {
+                    filter.branch = user.branch._id;
+                    console.log(`✅ Filtering by own branch: ${user.branch._id}`);
+                } else {
+                    return res.status(403).json({ 
+                        success: false, 
+                        message: 'You do not have access to any branch' 
+                    });
+                }
+            }
+        } else {
+            if (branchId) {
+                if (branchId === 'all') {
+                    console.log('✅ Showing ALL branches (SUPERADMIN/ADMIN with "All" selected)');
+                } else {
+                    filter.branch = new mongoose.Types.ObjectId(branchId);
+                    console.log(`✅ Filtering by branch: ${branchId}`);
+                }
+            } else {
+                console.log('✅ Showing ALL branches (no branch filter)');
+            }
+        }
 
-    // ========== APPLY MODEL TYPE FILTER IF PROVIDED ==========
-    if (modelType) {
-      console.log(`Applying model type filter: ${modelType}`);
-      const models = await mongoose.model('Model').find({ 
-        type: modelType.toUpperCase() 
-      }).select('_id').lean();
-      
-      const modelIds = models.map(model => model._id);
-      
-      if (modelIds.length > 0) {
-        bookingsQuery.where('model').in(modelIds);
-        console.log(`Filtering by ${modelIds.length} ${modelType} models`);
-      } else {
-        console.log(`No ${modelType} models found`);
+        // ========== STATUS FILTER ==========
+        if (status) {
+            filter.status = status;
+        } else {
+            filter.status = { $nin: ['CANCELLED', 'COMPLETED', 'CANCELLED_APPROVE', 'CANCELLED_REJECTED'] };
+        }
+
+        console.log('Outstanding Report Filter:', JSON.stringify(filter, null, 2));
+
+        // ========== FETCH BOOKINGS ==========
+        let bookingsQuery = Booking.find(filter)
+            .populate('model', 'model_name type')
+            .populate('color', 'name')
+            .populate('branch', 'name')
+            .populate('subdealer', 'name')
+            .populate('salesExecutive', 'name')
+            .populate('subdealerUser', 'name')
+            .populate({ path: 'payment.financer', select: 'name' })
+            .populate({
+                path: 'vehicleRef',
+                select: 'chassisNumber allocationHistory inwardDate',
+                model: 'Vehicle'
+            })
+            .sort({ createdAt: -1 });
+
+        // ========== APPLY MODEL TYPE FILTER IF PROVIDED ==========
+        if (modelType && modelType !== '') {
+            console.log(`Applying model type filter: ${modelType}`);
+            const models = await mongoose.model('Model').find({ 
+                type: modelType.toUpperCase() 
+            }).select('_id').lean();
+            
+            const modelIds = models.map(model => model._id);
+            
+            if (modelIds.length > 0) {
+                bookingsQuery = bookingsQuery.where('model').in(modelIds);
+                console.log(`Filtering by ${modelIds.length} ${modelType} models`);
+            } else {
+                console.log(`No ${modelType} models found`);
+                if (format === 'excel') {
+                    const workbook = new ExcelJS.Workbook();
+                    const worksheet = workbook.addWorksheet('Outstanding Report');
+                    worksheet.addRow(['No data found for the selected filters']);
+                    const fileName = `outstanding_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
+                    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+                    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+                    await workbook.xlsx.write(res);
+                    res.end();
+                    return;
+                } else {
+                    return res.status(200).json({
+                        success: true,
+                        count: 0,
+                        totals: { totalDealAmount: 0, totalReceivedAmount: 0, totalPendingAmount: 0, totalBalanceAmount: 0 },
+                        data: [],
+                        availableBranches,
+                        userAccessInfo: {
+                            hasAllBranchesAccess,
+                            branchAccess,
+                            accessibleBranchesCount: user.accessibleBranches?.length || 0,
+                            userBranch: user.branch ? { _id: user.branch._id, name: user.branch.name } : null
+                        },
+                        filters: { branchId, status, minBalance, maxBalance, modelType }
+                    });
+                }
+            }
+        }
+        
+        const bookings = await bookingsQuery.lean();
+        console.log(`Found ${bookings.length} bookings`);
+
+        if (bookings.length === 0) {
+            if (format === 'excel') {
+                const workbook = new ExcelJS.Workbook();
+                const worksheet = workbook.addWorksheet('Outstanding Report');
+                worksheet.addRow(['No bookings found for the selected filters']);
+                const fileName = `outstanding_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
+                res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+                res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+                await workbook.xlsx.write(res);
+                res.end();
+                return;
+            } else {
+                return res.status(200).json({
+                    success: true,
+                    count: 0,
+                    totals: { totalDealAmount: 0, totalReceivedAmount: 0, totalPendingAmount: 0, totalBalanceAmount: 0 },
+                    data: [],
+                    availableBranches,
+                    userAccessInfo: {
+                        hasAllBranchesAccess,
+                        branchAccess,
+                        accessibleBranchesCount: user.accessibleBranches?.length || 0,
+                        userBranch: user.branch ? { _id: user.branch._id, name: user.branch.name } : null
+                    },
+                    filters: { branchId, status, minBalance, maxBalance, modelType }
+                });
+            }
+        }
+
+        const bookingIds = bookings.map(b => b._id);
+
+        // ========== FETCH ALL LEDGER ENTRIES (BOTH APPROVED AND PENDING) ==========
+        const allLedgerEntries = await Ledger.find({ 
+            booking: { $in: bookingIds },
+            isDebit: false
+        }).select('amount approvalStatus booking paymentMode type').lean();
+
+        console.log(`Found ${allLedgerEntries.length} total ledger credit entries for these bookings`);
+
+        // Group ledger entries by booking and status
+        const approvedByBooking = {};
+        const pendingByBooking = {};
+        
+        allLedgerEntries.forEach(entry => {
+            if (entry.booking) {
+                const bookingId = entry.booking.toString();
+                if (entry.approvalStatus === 'Approved') {
+                    if (!approvedByBooking[bookingId]) approvedByBooking[bookingId] = [];
+                    approvedByBooking[bookingId].push(entry);
+                } else if (entry.approvalStatus === 'Pending') {
+                    if (!pendingByBooking[bookingId]) pendingByBooking[bookingId] = [];
+                    pendingByBooking[bookingId].push(entry);
+                }
+            }
+        });
+
+        // ========== PROCESS EACH BOOKING ==========
+        const processedBookings = bookings.map(booking => {
+            const bookingId = booking._id.toString();
+            
+            const approvedEntries = approvedByBooking[bookingId] || [];
+            const pendingEntries = pendingByBooking[bookingId] || [];
+            
+            const totalApprovedAmount = approvedEntries.reduce((sum, entry) => sum + (entry.amount || 0), 0);
+            const totalPendingForApproval = pendingEntries.reduce((sum, entry) => sum + (entry.amount || 0), 0);
+            
+            const dealAmount = booking.discountedAmount || booking.totalAmount || 0;
+            const balanceAmount = booking.balanceAmount !== undefined ? booking.balanceAmount : Math.max(0, dealAmount - totalApprovedAmount);
+            const bookingType = booking.payment?.type || '';
+            
+            // Debug log for problematic booking
+            if (booking.bookingNumber === 'BK001440') {
+                console.log(`\n🔍 DEBUG - Booking ${booking.bookingNumber}:`);
+                console.log(`  - dealAmount: ${dealAmount}`);
+                console.log(`  - balanceAmount from DB: ${booking.balanceAmount}`);
+                console.log(`  - totalApprovedAmount: ${totalApprovedAmount}`);
+                console.log(`  - totalPendingForApproval: ${totalPendingForApproval}`);
+                console.log(`  - Discounted Amount: ${booking.discountedAmount}`);
+                console.log(`  - Total Amount: ${booking.totalAmount}`);
+                console.log(`  - Approved entries count: ${approvedEntries.length}`);
+                console.log(`  - Pending entries count: ${pendingEntries.length}`);
+                if (approvedEntries.length > 0) {
+                    console.log(`  - Approved entry details:`, approvedEntries.map(e => ({ amount: e.amount, type: e.type, paymentMode: e.paymentMode })));
+                }
+            }
+            
+            let financierName = '';
+            if (booking.payment?.type === 'FINANCE' && booking.payment?.financer) {
+                if (typeof booking.payment.financer === 'object' && booking.payment.financer.name) {
+                    financierName = booking.payment.financer.name;
+                } else if (typeof booking.payment.financer === 'string') {
+                    financierName = booking.payment.financer;
+                }
+            }
+            
+            // ========== VEHICLE ALLOCATION AGE ==========
+            let allocatedChassisNumber = '';
+            let vehicleAge = '';
+            let vehicleInwardAge = '';
+            let allocationDate = null;
+            let ageInDaysFromAllocation = 0;
+            
+            if (booking.vehicleRef) {
+                allocatedChassisNumber = booking.vehicleRef.chassisNumber || '';
+                
+                if (booking.vehicleRef.inwardDate) {
+                    const inwardDateObj = new Date(booking.vehicleRef.inwardDate);
+                    const currentDate = new Date();
+                    inwardDateObj.setHours(0, 0, 0, 0);
+                    currentDate.setHours(0, 0, 0, 0);
+                    const inwardAgeDays = Math.floor((currentDate - inwardDateObj) / (1000 * 60 * 60 * 24));
+                    vehicleInwardAge = inwardAgeDays;
+                }
+                
+                if (booking.vehicleRef.allocationHistory && booking.vehicleRef.allocationHistory.length > 0) {
+                    const allocationEntries = booking.vehicleRef.allocationHistory.filter(
+                        history => history.bookingId && 
+                                  history.bookingId.toString() === booking._id.toString() &&
+                                  history.status === 'ALLOCATED'
+                    );
+                    
+                    if (allocationEntries.length > 0) {
+                        allocationEntries.sort((a, b) => new Date(b.allocatedAt) - new Date(a.allocatedAt));
+                        const latestAllocation = allocationEntries[0];
+                        allocationDate = latestAllocation.allocatedAt;
+                        
+                        if (allocationDate) {
+                            const allocationDateObj = new Date(allocationDate);
+                            const currentDate = new Date();
+                            allocationDateObj.setHours(0, 0, 0, 0);
+                            currentDate.setHours(0, 0, 0, 0);
+                            ageInDaysFromAllocation = Math.floor((currentDate - allocationDateObj) / (1000 * 60 * 60 * 24));
+                            vehicleAge = ageInDaysFromAllocation;
+                        }
+                    }
+                }
+                
+                if (!allocationDate) {
+                    const fallbackDate = booking.approvedAt || booking.updatedAt || booking.createdAt;
+                    if (fallbackDate) {
+                        allocationDate = fallbackDate;
+                        const fallbackDateObj = new Date(fallbackDate);
+                        const currentDate = new Date();
+                        fallbackDateObj.setHours(0, 0, 0, 0);
+                        currentDate.setHours(0, 0, 0, 0);
+                        ageInDaysFromAllocation = Math.floor((currentDate - fallbackDateObj) / (1000 * 60 * 60 * 24));
+                        vehicleAge = ageInDaysFromAllocation;
+                    }
+                }
+            }
+            
+            // ========== DETERMINE BRANCH/SUBDEALER NAME ==========
+            let branchOrSubdealerName = '';
+            if (booking.bookingType === 'BRANCH') {
+                branchOrSubdealerName = booking.branch?.name || '';
+            } else if (booking.bookingType === 'SUBDEALER') {
+                branchOrSubdealerName = booking.subdealer?.name || '';
+            }
+            
+            // ========== DETERMINE SALES EXECUTIVE/SUBDEALER USER NAME ==========
+            let salesExecutiveOrSubdealerUser = '';
+            if (booking.bookingType === 'BRANCH') {
+                salesExecutiveOrSubdealerUser = booking.salesExecutive?.name || '';
+            } else if (booking.bookingType === 'SUBDEALER') {
+                salesExecutiveOrSubdealerUser = booking.subdealerUser?.name || '';
+            }
+            
+            return {
+                ...booking,
+                bookingType,
+                financierName,
+                totalApprovedAmount,
+                totalPendingForApproval,
+                dealAmount,
+                balanceAmount: Math.max(0, balanceAmount),
+                approvedEntriesCount: approvedEntries.length,
+                pendingEntriesCount: pendingEntries.length,
+                allocatedChassisNumber,
+                vehicleAge,
+                vehicleInwardAge,
+                ageInDays: ageInDaysFromAllocation,
+                allocationDate,
+                ledgerEntriesCount: approvedEntries.length + pendingEntries.length,
+                hasPendingEntries: pendingEntries.length > 0,
+                branchOrSubdealerName,
+                salesExecutiveOrSubdealerUser
+            };
+        });
+
+        // Filter bookings with outstanding balance OR pending for approval
+        const outstandingBookings = processedBookings.filter(booking => 
+            booking.balanceAmount > 0 || booking.totalPendingForApproval > 0
+        );
+
+        // Apply balance range filter if specified
+        let filteredBookings = outstandingBookings;
+        if (minBalance || maxBalance) {
+            const minBal = minBalance ? parseFloat(minBalance) : 0;
+            const maxBal = maxBalance ? parseFloat(maxBalance) : Infinity;
+            filteredBookings = outstandingBookings.filter(booking => {
+                const checkBalance = booking.balanceAmount > 0 ? booking.balanceAmount : booking.totalPendingForApproval;
+                return checkBalance >= minBal && checkBalance <= maxBal;
+            });
+        }
+
+        console.log(`Found ${filteredBookings.length} bookings with outstanding or pending amounts`);
+
+        if (filteredBookings.length === 0) {
+            if (format === 'excel') {
+                const workbook = new ExcelJS.Workbook();
+                const worksheet = workbook.addWorksheet('Outstanding Report');
+                worksheet.addRow(['No bookings with outstanding or pending amounts found']);
+                const fileName = `outstanding_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
+                res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+                res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+                await workbook.xlsx.write(res);
+                res.end();
+                return;
+            } else {
+                return res.status(200).json({
+                    success: true,
+                    count: 0,
+                    totals: { totalDealAmount: 0, totalReceivedAmount: 0, totalPendingAmount: 0, totalBalanceAmount: 0 },
+                    data: [],
+                    availableBranches,
+                    userAccessInfo: {
+                        hasAllBranchesAccess,
+                        branchAccess,
+                        accessibleBranchesCount: user.accessibleBranches?.length || 0,
+                        userBranch: user.branch ? { _id: user.branch._id, name: user.branch.name } : null
+                    },
+                    filters: { branchId, status, minBalance, maxBalance, modelType }
+                });
+            }
+        }
+
+        // ========== GENERATE EXCEL REPORT ==========
         if (format === 'excel') {
-          const workbook = new ExcelJS.Workbook();
-          workbook.addWorksheet('Outstanding Report');
-          const fileName = `outstanding_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
-          res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-          res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-          await workbook.xlsx.write(res);
-          res.end();
-          return;
-        } else {
-          return res.status(200).json({
+            const workbook = new ExcelJS.Workbook();
+            
+            let worksheetName = 'Outstanding Report';
+            if (filter.branch && typeof filter.branch === 'object' && !filter.branch.$in && filter.branch._id) {
+                const branch = filteredBookings[0]?.branch;
+                if (branch?.name) worksheetName = `${branch.name} Outstanding Report`;
+            } else if (hasAllBranchesAccess && (!branchId || branchId === 'all')) {
+                worksheetName = 'All Branches Outstanding Report';
+            }
+            
+            const worksheet = workbook.addWorksheet(worksheetName.substring(0, 31));
+
+            const headers = [
+                'Booking Number',
+                'Customer Name',
+                'Mobile 1',
+                'Mobile 2',
+                'Model',
+                'Model Type',
+                'Color',
+                'Booking Type',
+                'Financier Name',
+                'Branch/Subdealer',
+                'Sales Executive/Subdealer User',
+                'Allocated Chassis Number',
+                'Age (Allocation)',
+                'Age (Inward)',
+                'Allocated Date',
+                'Deal Amount (₹)',
+                'Verified Amount (₹)',
+                'Pending Verification Amount (₹)',
+                'Balance Amount (₹)',
+                'Booking Status',
+                'Booking Date'
+            ];
+
+            worksheet.columns = [
+                { header: 'Booking Number', key: 'bookingNumber', width: 15 },
+                { header: 'Customer Name', key: 'customerName', width: 25 },
+                { header: 'Mobile 1', key: 'mobile1', width: 13 },
+                { header: 'Mobile 2', key: 'mobile2', width: 13 },
+                { header: 'Model', key: 'model', width: 20 },
+                { header: 'Model Type', key: 'modelType', width: 12 },
+                { header: 'Color', key: 'color', width: 12 },
+                { header: 'Booking Type', key: 'bookingType', width: 12 },
+                { header: 'Financier Name', key: 'financierName', width: 25 },
+                { header: 'Branch/Subdealer', key: 'branchSubdealer', width: 25 },
+                { header: 'Sales Executive', key: 'salesExecutive', width: 25 },
+                { header: 'Allocated Chassis No', key: 'chassisNo', width: 20 },
+                { header: 'Age (Allocation)', key: 'ageAllocation', width: 14 },
+                { header: 'Age (Inward)', key: 'ageInward', width: 12 },
+                { header: 'Allocated Date', key: 'allocatedDate', width: 14 },
+                { header: 'Deal Amount (₹)', key: 'dealAmount', width: 16 },
+                { header: 'Verified Amount (₹)', key: 'verifiedAmount', width: 16 },
+                { header: 'Pending Amount (₹)', key: 'pendingAmount', width: 18 },
+                { header: 'Balance Amount (₹)', key: 'balanceAmount', width: 16 },
+                { header: 'Booking Status', key: 'status', width: 15 },
+                { header: 'Booking Date', key: 'bookingDate', width: 14 }
+            ];
+
+            // Style header row
+            const headerRow = worksheet.getRow(1);
+            headerRow.eachCell((cell) => {
+                cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+                cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E75B5' } };
+                cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+                cell.border = {
+                    top: { style: 'thin' }, left: { style: 'thin' },
+                    bottom: { style: 'thin' }, right: { style: 'thin' }
+                };
+            });
+
+            // Add data rows
+            filteredBookings.forEach((booking, index) => {
+                const row = worksheet.addRow({
+                    bookingNumber: booking.bookingNumber || '',
+                    customerName: booking.customerDetails?.name || '',
+                    mobile1: booking.customerDetails?.mobile1 || '',
+                    mobile2: booking.customerDetails?.mobile2 || '',
+                    model: booking.model?.model_name || '',
+                    modelType: booking.model?.type || '',
+                    color: booking.color?.name || '',
+                    bookingType: booking.bookingType || '',
+                    financierName: booking.financierName || '',
+                    branchSubdealer: booking.branchOrSubdealerName || '',
+                    salesExecutive: booking.salesExecutiveOrSubdealerUser || '',
+                    chassisNo: booking.allocatedChassisNumber || '',
+                    ageAllocation: booking.vehicleAge !== '' ? booking.vehicleAge : '',
+                    ageInward: booking.vehicleInwardAge !== '' ? booking.vehicleInwardAge : '',
+                    allocatedDate: booking.allocationDate ? moment(booking.allocationDate).format('DD/MM/YYYY') : '',
+                    dealAmount: booking.dealAmount,
+                    verifiedAmount: booking.totalApprovedAmount,
+                    pendingAmount: booking.totalPendingForApproval,
+                    balanceAmount: booking.balanceAmount,
+                    status: booking.status || '',
+                    bookingDate: booking.createdAt ? moment(booking.createdAt).format('DD/MM/YYYY') : ''
+                });
+
+                // Format amount columns
+                ['dealAmount', 'verifiedAmount', 'pendingAmount', 'balanceAmount'].forEach(colKey => {
+                    const cell = row.getCell(colKey);
+                    if (typeof cell.value === 'number') {
+                        cell.numFmt = '#,##0.00';
+                        cell.alignment = { horizontal: 'right' };
+                    }
+                });
+
+                // Center align date and age columns
+                ['ageAllocation', 'ageInward', 'allocatedDate', 'bookingDate'].forEach(colKey => {
+                    const cell = row.getCell(colKey);
+                    if (cell.value) {
+                        cell.alignment = { horizontal: 'center' };
+                    }
+                });
+
+                // Alternating row colors
+                if (index % 2 === 0) {
+                    row.eachCell((cell) => {
+                        cell.fill = {
+                            type: 'pattern',
+                            pattern: 'solid',
+                            fgColor: { argb: 'FFF2F2F2' }
+                        };
+                    });
+                }
+            });
+
+            // Add totals row
+            worksheet.addRow([]);
+            const totalRow = worksheet.addRow({
+                bookingNumber: 'GRAND TOTAL:',
+                dealAmount: filteredBookings.reduce((sum, b) => sum + (b.dealAmount || 0), 0),
+                verifiedAmount: filteredBookings.reduce((sum, b) => sum + (b.totalApprovedAmount || 0), 0),
+                pendingAmount: filteredBookings.reduce((sum, b) => sum + (b.totalPendingForApproval || 0), 0),
+                balanceAmount: filteredBookings.reduce((sum, b) => sum + (b.balanceAmount || 0), 0)
+            });
+
+            totalRow.eachCell((cell) => {
+                cell.font = { bold: true };
+                if (cell.col >= 16 && cell.col <= 19) {
+                    cell.numFmt = '#,##0.00';
+                    cell.alignment = { horizontal: 'right' };
+                    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE0E0E0' } };
+                }
+            });
+            totalRow.getCell('bookingNumber').alignment = { horizontal: 'right' };
+
+            // Apply auto-filter
+            if (worksheet.rowCount > 2) {
+                const lastColLetter = String.fromCharCode(64 + worksheet.columnCount);
+                worksheet.autoFilter = { from: 'A1', to: `${lastColLetter}${worksheet.rowCount - 1}` };
+            }
+
+            worksheet.views = [{ state: 'frozen', ySplit: 1 }];
+
+            const fileName = `outstanding_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
+            res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+            res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+            await workbook.xlsx.write(res);
+            res.end();
+            return;
+        }
+
+        // ========== RETURN JSON FORMAT ==========
+        const formattedBookings = filteredBookings.map(booking => ({
+            bookingNumber: booking.bookingNumber,
+            customerName: booking.customerDetails?.name || '',
+            mobile1: booking.customerDetails?.mobile1 || '',
+            mobile2: booking.customerDetails?.mobile2 || '',
+            model: booking.model?.model_name || '',
+            modelType: booking.model?.type || '',
+            color: booking.color?.name || '',
+            bookingType: booking.bookingType || '',
+            financierName: booking.financierName || '',
+            branchOrSubdealerName: booking.branchOrSubdealerName || '',
+            salesExecutiveOrSubdealerUser: booking.salesExecutiveOrSubdealerUser || '',
+            allocatedChassisNumber: booking.allocatedChassisNumber || '',
+            vehicleAge: booking.vehicleAge || '',
+            vehicleInwardAge: booking.vehicleInwardAge || '',
+            ageInDays: booking.ageInDays || 0,
+            allocationDate: booking.allocationDate ? moment(booking.allocationDate).format('DD/MM/YYYY') : '',
+            allocationDateRaw: booking.allocationDate,
+            dealAmount: booking.dealAmount,
+            totalReceivedAmount: booking.totalApprovedAmount,
+            totalPendingAmount: booking.totalPendingForApproval,
+            balanceAmount: booking.balanceAmount,
+            bookingStatus: booking.status || '',
+            branchName: booking.branch?.name || '',
+            branchId: booking.branch?._id || null,
+            bookingDate: booking.createdAt,
+            formattedBookingDate: booking.createdAt ? moment(booking.createdAt).format('DD/MM/YYYY') : '',
+            bookingId: booking._id,
+            customerDetails: {
+                aadharNumber: booking.customerDetails?.aadharNumber || '',
+                panNo: booking.customerDetails?.panNo || '',
+                address: booking.customerDetails?.address || ''
+            },
+            paymentType: booking.bookingType || '',
+            ledgerStats: {
+                approvedEntries: booking.approvedEntriesCount,
+                pendingEntries: booking.pendingEntriesCount
+            },
+            hasPendingEntries: booking.hasPendingEntries,
+            ledgerEntriesCount: booking.ledgerEntriesCount
+        }));
+
+        const totals = {
+            totalDealAmount: filteredBookings.reduce((sum, b) => sum + (b.dealAmount || 0), 0),
+            totalReceivedAmount: filteredBookings.reduce((sum, b) => sum + (b.totalApprovedAmount || 0), 0),
+            totalPendingAmount: filteredBookings.reduce((sum, b) => sum + (b.totalPendingForApproval || 0), 0),
+            totalBalanceAmount: filteredBookings.reduce((sum, b) => sum + (b.balanceAmount || 0), 0)
+        };
+
+        res.status(200).json({
             success: true,
-            count: 0,
-            totals: { totalDealAmount: 0, totalReceivedAmount: 0, totalPendingAmount: 0, totalBalanceAmount: 0 },
-            data: [],
+            count: filteredBookings.length,
+            totals,
+            data: formattedBookings,
             availableBranches,
             userAccessInfo: {
-              hasAllBranchesAccess,
-              branchAccess,
-              accessibleBranchesCount: user.accessibleBranches?.length || 0,
-              userBranch: user.branch ? { _id: user.branch._id, name: user.branch.name } : null
+                hasAllBranchesAccess,
+                branchAccess,
+                accessibleBranchesCount: user.accessibleBranches?.length || 0,
+                userBranch: user.branch ? { _id: user.branch._id, name: user.branch.name } : null
             },
-            filters: { branchId, status, minBalance, maxBalance, modelType }
-          });
-        }
-      }
-    }
-    
-    const bookings = await bookingsQuery.lean();
-    console.log(`Found ${bookings.length} bookings`);
-
-    const bookingIds = bookings.map(b => b._id);
-
-    // ========== FETCH ALL LEDGER ENTRIES ==========
-    const allLedgerEntries = await Ledger.find({ booking: { $in: bookingIds } })
-      .select('amount paymentMode type approvalStatus isDebit booking')
-      .lean();
-
-    console.log(`Found ${allLedgerEntries.length} total ledger entries for these bookings`);
-
-    const ledgerByBooking = {};
-    allLedgerEntries.forEach(entry => {
-      const bookingId = entry.booking.toString();
-      if (!ledgerByBooking[bookingId]) ledgerByBooking[bookingId] = [];
-      ledgerByBooking[bookingId].push(entry);
-    });
-
-    // ========== PROCESS EACH BOOKING ==========
-    const processedBookings = bookings.map(booking => {
-      const bookingLedgerEntries = ledgerByBooking[booking._id.toString()] || [];
-      console.log(`Booking ${booking.bookingNumber}: ${bookingLedgerEntries.length} ledger entries found`);
-      
-      const approvedEntries = bookingLedgerEntries.filter(entry => 
-        entry.approvalStatus === 'Approved' && !entry.isDebit
-      );
-      const pendingEntries = bookingLedgerEntries.filter(entry => 
-        entry.approvalStatus === 'Pending' && !entry.isDebit
-      );
-      
-      if (pendingEntries.length > 0) {
-        console.log(`  Found ${pendingEntries.length} pending entries for booking ${booking.bookingNumber}`);
-      }
-      
-      const totalApprovedAmount = approvedEntries.reduce((sum, entry) => sum + (entry.amount || 0), 0);
-      const totalPendingForApproval = pendingEntries.reduce((sum, entry) => sum + (entry.amount || 0), 0);
-      const dealAmount = booking.discountedAmount || 0;
-      const balanceAmount = dealAmount - totalApprovedAmount;
-      const bookingType = booking.payment?.type || '';
-      
-      let financierName = '';
-      if (booking.payment?.type === 'FINANCE' && booking.payment?.financer) {
-        financierName = booking.payment.financer.name || '';
-      }
-      
-      // ========== VEHICLE ALLOCATION AGE (from allocation date) ==========
-      let allocatedChassisNumber = '';
-      let vehicleAge = '';
-      let vehicleInwardAge = '';
-      let allocationDate = null;
-      let ageInDaysFromAllocation = 0;
-      
-      if (booking.vehicleRef) {
-        allocatedChassisNumber = booking.vehicleRef.chassisNumber || '';
-        
-        if (booking.vehicleRef.inwardDate) {
-          const inwardDateObj = new Date(booking.vehicleRef.inwardDate);
-          const currentDate = new Date();
-          inwardDateObj.setHours(0, 0, 0, 0);
-          currentDate.setHours(0, 0, 0, 0);
-          const inwardAgeDays = Math.floor((currentDate - inwardDateObj) / (1000 * 60 * 60 * 24));
-          vehicleInwardAge = inwardAgeDays;
-          console.log(`✅ Booking ${booking.bookingNumber}: Inward Age = ${vehicleInwardAge} days (inward on ${moment(booking.vehicleRef.inwardDate).format('DD/MM/YYYY')})`);
-        }
-        
-        if (booking.vehicleRef.allocationHistory && booking.vehicleRef.allocationHistory.length > 0) {
-          const allocationEntries = booking.vehicleRef.allocationHistory.filter(
-            history => history.bookingId && 
-                      history.bookingId.toString() === booking._id.toString() &&
-                      history.status === 'ALLOCATED'
-          );
-          
-          if (allocationEntries.length > 0) {
-            allocationEntries.sort((a, b) => new Date(b.allocatedAt) - new Date(a.allocatedAt));
-            const latestAllocation = allocationEntries[0];
-            allocationDate = latestAllocation.allocatedAt;
-            
-            if (allocationDate) {
-              const allocationDateObj = new Date(allocationDate);
-              const currentDate = new Date();
-              allocationDateObj.setHours(0, 0, 0, 0);
-              currentDate.setHours(0, 0, 0, 0);
-              ageInDaysFromAllocation = Math.floor((currentDate - allocationDateObj) / (1000 * 60 * 60 * 24));
-              vehicleAge = ageInDaysFromAllocation;
-              
-              console.log(`✅ Booking ${booking.bookingNumber}: Age from allocation = ${vehicleAge} days (allocated on ${moment(allocationDate).format('DD/MM/YYYY')})`);
+            filters: { branchId, status, minBalance, maxBalance, modelType },
+            debug: {
+                totalBookings: bookings.length,
+                totalLedgerEntries: allLedgerEntries.length,
+                bookingsWithPendingAmount: filteredBookings.filter(b => b.totalPendingAmount > 0).length,
+                bookingsWithAllocationDate: filteredBookings.filter(b => b.allocationDate).length
             }
-          } else {
-            console.log(`⚠️ Booking ${booking.bookingNumber}: No allocation entry found in vehicle history for this booking`);
-          }
-        }
-        
-        if (!allocationDate) {
-          const fallbackDate = booking.approvedAt || booking.updatedAt || booking.createdAt;
-          if (fallbackDate) {
-            allocationDate = fallbackDate;
-            const fallbackDateObj = new Date(fallbackDate);
-            const currentDate = new Date();
-            fallbackDateObj.setHours(0, 0, 0, 0);
-            currentDate.setHours(0, 0, 0, 0);
-            ageInDaysFromAllocation = Math.floor((currentDate - fallbackDateObj) / (1000 * 60 * 60 * 24));
-            vehicleAge = ageInDaysFromAllocation;
-            
-            console.log(`⚠️ Booking ${booking.bookingNumber}: Using fallback date for age: ${moment(allocationDate).format('DD/MM/YYYY')} -> ${vehicleAge}`);
-          }
-        }
-      }
-      
-      // ========== DETERMINE BRANCH/SUBDEALER NAME ==========
-      let branchOrSubdealerName = '';
-      if (booking.bookingType === 'BRANCH') {
-        branchOrSubdealerName = booking.branch?.name || '';
-      } else if (booking.bookingType === 'SUBDEALER') {
-        branchOrSubdealerName = booking.subdealer?.name || '';
-      }
-      
-      // ========== DETERMINE SALES EXECUTIVE/SUBDEALER USER NAME ==========
-      let salesExecutiveOrSubdealerUser = '';
-      if (booking.bookingType === 'BRANCH') {
-        salesExecutiveOrSubdealerUser = booking.salesExecutive?.name || '';
-      } else if (booking.bookingType === 'SUBDEALER') {
-        salesExecutiveOrSubdealerUser = booking.subdealerUser?.name || '';
-      }
-      
-      let salesExecutiveName = '';
-      if (booking.salesExecutive) {
-        salesExecutiveName = booking.salesExecutive.name || '';
-      }
-      
-      return {
-        ...booking,
-        bookingType,
-        financierName,
-        totalApprovedAmount,
-        totalPendingForApproval,
-        dealAmount,
-        balanceAmount,
-        approvedEntriesCount: approvedEntries.length,
-        pendingEntriesCount: pendingEntries.length,
-        allocatedChassisNumber,
-        vehicleAge,
-        vehicleInwardAge,
-        ageInDays: ageInDaysFromAllocation,
-        allocationDate,
-        salesExecutiveName,
-        ledgerEntriesCount: bookingLedgerEntries.length,
-        hasPendingEntries: pendingEntries.length > 0,
-        // New fields
-        branchOrSubdealerName,      // Branch name or Subdealer name
-        salesExecutiveOrSubdealerUser // Sales executive name or Subdealer user name
-      };
-    });
-
-    // Filter bookings with outstanding balance OR pending for approval
-    const outstandingBookings = processedBookings.filter(booking => 
-      booking.balanceAmount > 0 || booking.totalPendingForApproval > 0
-    );
-
-    // Apply balance range filter if specified
-    let filteredBookings = outstandingBookings;
-    if (minBalance || maxBalance) {
-      filteredBookings = outstandingBookings.filter(booking => {
-        if (minBalance && booking.balanceAmount < parseFloat(minBalance)) return false;
-        if (maxBalance && booking.balanceAmount > parseFloat(maxBalance)) return false;
-        return true;
-      });
-    }
-
-    console.log(`Found ${filteredBookings.length} bookings with outstanding or pending amounts`);
-
-    if (filteredBookings.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'No bookings with outstanding or pending amounts found',
-        availableBranches,
-        userAccessInfo: { hasAllBranchesAccess, branchAccess, accessibleBranchesCount: user.accessibleBranches?.length || 0 }
-      });
-    }
-
-    // ========== GENERATE EXCEL REPORT ==========
-    if (format === 'excel') {
-      const workbook = new ExcelJS.Workbook();
-      
-      let worksheetName = 'Outstanding Report';
-      if (filter.branch && typeof filter.branch === 'object' && !filter.branch.$in) {
-        const branch = filteredBookings[0]?.branch;
-        if (branch?.name) worksheetName = `${branch.name} Outstanding Report`;
-      } else if (hasAllBranchesAccess && (!branchId || branchId === 'all')) {
-        worksheetName = 'All Branches Outstanding Report';
-      }
-      
-      const worksheet = workbook.addWorksheet(worksheetName);
-
-      // ✅ Updated headers - Added "Branch/Subdealer" and "Sales Executive/Subdealer User"
-      const headers = [
-        'Booking Number',
-        'Customer Name',
-        'Mobile 1',
-        'Mobile 2',
-        'Model',
-        'Model Type',
-        'Color',
-        'Booking Type',
-        'Financier Name',
-        'Branch/Subdealer',              // ✅ New column
-        'Sales Executive/Subdealer User', // ✅ New column
-        'Allocated Chassis Number',
-        'Age (Allocation)',
-        'Age (Inward)',
-        'Allocated Date',
-        'Deal Amount',
-        'Verified Amount',
-        'Pending Verification Amount',
-        'Balance Amount',
-        'Booking Status',
-        'Booking Date'
-      ];
-
-      const columns = headers.map((header, index) => {
-        let width = 20;
-        if (header === 'Booking Number') width = 18;
-        else if (header === 'Customer Name') width = 25;
-        else if (header === 'Mobile 1' || header === 'Mobile 2') width = 15;
-        else if (header === 'Model') width = 20;
-        else if (header === 'Model Type') width = 12;
-        else if (header === 'Color') width = 15;
-        else if (header === 'Booking Type') width = 15;
-        else if (header === 'Financier Name') width = 25;
-        else if (header === 'Branch/Subdealer') width = 25;        // ✅ New column width
-        else if (header === 'Sales Executive/Subdealer User') width = 25; // ✅ New column width
-        else if (header === 'Allocated Chassis Number') width = 22;
-        else if (header === 'Age (Allocation)') width = 16;
-        else if (header === 'Age (Inward)') width = 14;
-        else if (header === 'Allocated Date') width = 15;
-        else if (['Deal Amount', 'Verified Amount', 'Pending Verification Amount', 'Balance Amount'].includes(header)) width = 18;
-        else if (header === 'Booking Status') width = 15;
-        else if (header === 'Booking Date') width = 15;
-
-        return {
-          header,
-          key: `col_${index}`,
-          width,
-          style: header.includes('Amount') ? { numFmt: '#,##0.00' } : {}
-        };
-      });
-
-      worksheet.columns = columns;
-
-      // ✅ Updated row data mapping with new columns
-      filteredBookings.forEach((booking) => {
-        const rowData = {};
-        rowData['col_0']  = booking.bookingNumber || '';
-        rowData['col_1']  = booking.customerDetails?.name || '';
-        rowData['col_2']  = booking.customerDetails?.mobile1 || '';
-        rowData['col_3']  = booking.customerDetails?.mobile2 || '';
-        rowData['col_4']  = booking.model?.model_name || '';
-        rowData['col_5']  = booking.model?.type || '';
-        rowData['col_6']  = booking.color?.name || '';
-        rowData['col_7']  = booking.bookingType || '';
-        rowData['col_8']  = booking.financierName || '';
-        rowData['col_9']  = booking.branchOrSubdealerName || '';     // ✅ New column
-        rowData['col_10'] = booking.salesExecutiveOrSubdealerUser || ''; // ✅ New column
-        rowData['col_11'] = booking.allocatedChassisNumber || '';
-        rowData['col_12'] = booking.vehicleAge || '';
-        rowData['col_13'] = booking.vehicleInwardAge || '';
-        rowData['col_14'] = booking.allocationDate ? moment(booking.allocationDate).format('DD/MM/YYYY') : '';
-        rowData['col_15'] = booking.dealAmount;
-        rowData['col_16'] = booking.totalApprovedAmount;
-        rowData['col_17'] = booking.totalPendingForApproval;
-        rowData['col_18'] = booking.balanceAmount;
-        rowData['col_19'] = booking.status || '';
-        rowData['col_20'] = booking.createdAt ? moment(booking.createdAt).format('DD/MM/YYYY') : '';
-        worksheet.addRow(rowData);
-      });
-
-      // Style header row
-      worksheet.getRow(1).eachCell((cell) => {
-        cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E75B5' } };
-        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-        cell.border = {
-          top: { style: 'thin' }, left: { style: 'thin' },
-          bottom: { style: 'thin' }, right: { style: 'thin' }
-        };
-      });
-
-      // Format amount columns and center-align date/age columns
-      for (let i = 1; i <= filteredBookings.length; i++) {
-        const row = worksheet.getRow(i + 1);
-        
-        // Amount columns: Deal(15), Verified(16), Pending(17), Balance(18)
-        [15, 16, 17, 18].forEach(colIndex => {
-          const cell = row.getCell(colIndex + 1);
-          if (typeof cell.value === 'number') {
-            cell.numFmt = '#,##0.00';
-            cell.alignment = { horizontal: 'right' };
-          }
-        });
-        
-        // Age columns center-aligned: col_12, col_13
-        [12, 13].forEach(colIndex => {
-          const cell = row.getCell(colIndex + 1);
-          if (cell.value !== '' && cell.value !== null) {
-            cell.alignment = { horizontal: 'center' };
-          }
         });
 
-        // Date columns center-aligned: col_14 (Allocated Date), col_20 (Booking Date)
-        [14, 20].forEach(colIndex => {
-          const cell = row.getCell(colIndex + 1);
-          if (cell.value) cell.alignment = { horizontal: 'center' };
+    } catch (error) {
+        console.error('Error generating outstanding report:', error);
+        console.error('Error stack:', error.stack);
+        
+        res.status(500).json({
+            success: false,
+            message: 'Error generating outstanding report',
+            error: error.message,
+            stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
         });
-      }
-
-      // Add totals row
-      const totalsRow = worksheet.addRow({});
-      const totalDealAmount  = filteredBookings.reduce((sum, b) => sum + b.dealAmount, 0);
-      const totalReceived    = filteredBookings.reduce((sum, b) => sum + b.totalApprovedAmount, 0);
-      const totalPending     = filteredBookings.reduce((sum, b) => sum + b.totalPendingForApproval, 0);
-      const totalBalance     = filteredBookings.reduce((sum, b) => sum + b.balanceAmount, 0);
-      
-      // Totals shifted by new columns (col_15 to col_18 are now amount columns)
-      totalsRow.getCell(16).value = totalDealAmount;
-      totalsRow.getCell(17).value = totalReceived;
-      totalsRow.getCell(18).value = totalPending;
-      totalsRow.getCell(19).value = totalBalance;
-      
-      totalsRow.eachCell((cell) => {
-        cell.font = { bold: true };
-        if (cell.col >= 16 && cell.col <= 19) {
-          cell.numFmt = '#,##0.00';
-          cell.alignment = { horizontal: 'right' };
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } };
-        }
-      });
-      
-      totalsRow.getCell(1).value = 'GRAND TOTALS:';
-      totalsRow.getCell(1).alignment = { horizontal: 'right' };
-      totalsRow.getCell(1).font = { bold: true };
-
-      if (worksheet.rowCount > 1) {
-        const lastColLetter = String.fromCharCode(64 + worksheet.columnCount);
-        worksheet.autoFilter = { from: 'A1', to: `${lastColLetter}${worksheet.rowCount}` };
-      }
-
-      worksheet.views = [{ state: 'frozen', ySplit: 1 }];
-
-      const fileName = `outstanding_report_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
-      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-      await workbook.xlsx.write(res);
-      res.end();
-
-    } else {
-      // ========== RETURN JSON FORMAT ==========
-      const formattedBookings = filteredBookings.map(booking => ({
-        bookingNumber: booking.bookingNumber,
-        customerName: booking.customerDetails?.name || '',
-        mobile1: booking.customerDetails?.mobile1 || '',
-        mobile2: booking.customerDetails?.mobile2 || '',
-        model: booking.model?.model_name || '',
-        modelType: booking.model?.type || '',
-        color: booking.color?.name || '',
-        bookingType: booking.bookingType || '',
-        financierName: booking.financierName || '',
-        branchOrSubdealerName: booking.branchOrSubdealerName || '',        // ✅ New field
-        salesExecutiveOrSubdealerUser: booking.salesExecutiveOrSubdealerUser || '', // ✅ New field
-        allocatedChassisNumber: booking.allocatedChassisNumber || '',
-        vehicleAge: booking.vehicleAge || '',
-        vehicleInwardAge: booking.vehicleInwardAge || '',
-        ageInDays: booking.ageInDays || 0,
-        allocationDate: booking.allocationDate ? moment(booking.allocationDate).format('DD/MM/YYYY') : '',
-        allocationDateRaw: booking.allocationDate,
-        dealAmount: booking.dealAmount,
-        totalReceivedAmount: booking.totalApprovedAmount,
-        totalPendingAmount: booking.totalPendingForApproval,
-        balanceAmount: booking.balanceAmount,
-        bookingStatus: booking.status || '',
-        branchName: booking.branch?.name || '',
-        branchId: booking.branch?._id || null,
-        bookingDate: booking.createdAt,
-        formattedBookingDate: booking.createdAt ? moment(booking.createdAt).format('DD/MM/YYYY') : '',
-        bookingId: booking._id,
-        customerDetails: {
-          aadharNumber: booking.customerDetails?.aadharNumber || '',
-          panNo: booking.customerDetails?.panNo || '',
-          address: booking.customerDetails?.address || ''
-        },
-        paymentType: booking.bookingType || '',
-        ledgerStats: {
-          approvedEntries: booking.approvedEntriesCount,
-          pendingEntries: booking.pendingEntriesCount
-        },
-        hasPendingEntries: booking.hasPendingEntries,
-        ledgerEntriesCount: booking.ledgerEntriesCount
-      }));
-
-      const totals = {
-        totalDealAmount: filteredBookings.reduce((sum, b) => sum + b.dealAmount, 0),
-        totalReceivedAmount: filteredBookings.reduce((sum, b) => sum + b.totalApprovedAmount, 0),
-        totalPendingAmount: filteredBookings.reduce((sum, b) => sum + b.totalPendingForApproval, 0),
-        totalBalanceAmount: filteredBookings.reduce((sum, b) => sum + b.balanceAmount, 0)
-      };
-
-      res.status(200).json({
-        success: true,
-        count: filteredBookings.length,
-        totals,
-        data: formattedBookings,
-        availableBranches,
-        userAccessInfo: {
-          hasAllBranchesAccess,
-          branchAccess,
-          accessibleBranchesCount: user.accessibleBranches?.length || 0,
-          userBranch: user.branch ? { _id: user.branch._id, name: user.branch.name } : null
-        },
-        filters: { branchId, status, minBalance, maxBalance, modelType },
-        debug: {
-          totalBookings: bookings.length,
-          totalLedgerEntries: allLedgerEntries.length,
-          bookingsWithPendingAmount: filteredBookings.filter(b => b.totalPendingForApproval > 0).length,
-          bookingsWithAllocationDate: filteredBookings.filter(b => b.allocationDate).length
-        }
-      });
     }
-
-  } catch (error) {
-    console.error('Error generating outstanding report:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Error generating outstanding report',
-      error: error.message,
-      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
-    });
-  }
 };
 
 
@@ -12700,9 +12955,6 @@ function getAlignment(header) {
 // };
 
 
-
-
-
 exports.generateSubdealerPaymentAllocationReport = async (req, res) => {
   try {
     const {
@@ -13205,6 +13457,1123 @@ exports.generateSubdealerPaymentAllocationReport = async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'Error generating subdealer allocation report',
+      error: error.message,
+      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
+    });
+  }
+};
+
+/**
+ * Generate Broker On-Account Payment Report - SIMPLIFIED
+ * Shows ONLY payments received from brokers (on-account credits)
+ * DOES NOT show allocations to bookings
+ * @route GET /api/v1/reports/broker/on-account
+ * @access Private
+ */
+/**
+ * Generate Broker On-Account Payment Report - SIMPLIFIED
+ * Shows ONLY payments received from brokers (on-account credits)
+ * DOES NOT show allocations to bookings
+ * @route GET /api/v1/reports/broker/on-account
+ * @access Private
+ */
+/**
+ * Generate Broker On-Account Payment Report - SIMPLIFIED
+ * Shows ONLY payments received from brokers (on-account credits)
+ * DOES NOT show allocations to bookings
+ * @route GET /api/v1/reports/broker/on-account
+ * @access Private
+ */
+exports.brokerOnAccountReport = async (req, res) => {
+  try {
+    const {
+      brokerId,
+      branchId,
+      startDate,
+      endDate,
+      status = 'all', // 'approved', 'pending', 'all'
+      format = 'excel'
+    } = req.query;
+
+    // ========== USER AUTH & BRANCH ACCESS ==========
+    const userId = req.user.id;
+
+    const user = await User.findById(userId)
+      .select('-otp -otpExpires -emailOtp -emailOtpExpires -password')
+      .populate({ path: 'roles', select: 'name isSuperAdmin permissionsCount' })
+      .populate('branch')
+      .populate({
+        path: 'accessibleBranches',
+        model: 'Branch',
+        select: '_id name address city state pincode phone email'
+      })
+      .lean();
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const roleNames = (user.roles || []).map(role => role.name);
+    const isActualSuperAdmin = roleNames.includes('SUPERADMIN');
+    const isSuperAdminFlag = (user.roles || []).some(role => role.isSuperAdmin === true);
+    const branchAccess = user.branchAccess || 'OWN';
+
+    const hasAllBranchesAccess = isActualSuperAdmin || branchAccess === 'ALL' || isSuperAdminFlag;
+
+    console.log(`👤 User: ${user.name} | Role: ${roleNames} | Access: ${branchAccess}`);
+
+    // ========== GET AVAILABLE BROKERS FOR DROPDOWN ==========
+    let brokerFilter = {};
+    
+    if (!hasAllBranchesAccess) {
+      let accessibleBranchIds = [];
+      if (branchAccess === 'ASSIGNED' && user.accessibleBranches?.length) {
+        accessibleBranchIds = user.accessibleBranches.map(b => b._id);
+      } else if (user.branch?._id) {
+        accessibleBranchIds = [user.branch._id];
+      }
+      
+      if (accessibleBranchIds.length > 0) {
+        brokerFilter['branches.branch'] = { $in: accessibleBranchIds };
+      }
+    }
+
+    // Handle branchId === 'ALL' or 'all' properly
+    if (branchId && branchId !== 'ALL' && branchId !== 'all') {
+      if (mongoose.Types.ObjectId.isValid(branchId)) {
+        brokerFilter['branches.branch'] = new mongoose.Types.ObjectId(branchId);
+      } else {
+        console.log(`Invalid branchId format: ${branchId}, skipping branch filter`);
+      }
+    }
+
+    const brokers = await Broker.find(brokerFilter)
+      .select('_id name mobile email')
+      .sort({ name: 1 })
+      .lean();
+
+    const availableBrokers = brokers.length > 1 
+      ? [{ _id: 'all', name: 'All Brokers' }, ...brokers]
+      : brokers;
+
+    // ========== GET AVAILABLE BRANCHES FOR DROPDOWN ==========
+    let availableBranches = [];
+
+    if (hasAllBranchesAccess) {
+      availableBranches = await Branch.find({ is_active: true })
+        .select('_id name address city')
+        .sort({ name: 1 })
+        .lean();
+    } else if (branchAccess === 'ASSIGNED' && user.accessibleBranches?.length) {
+      availableBranches = user.accessibleBranches
+        .map(b => ({ _id: b._id, name: b.name, address: b.address, city: b.city }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+    } else if (user.branch) {
+      availableBranches = [{ _id: user.branch._id, name: user.branch.name }];
+    }
+
+    if (availableBranches.length > 1) {
+      availableBranches.unshift({ _id: 'all', name: 'All Branches' });
+    }
+
+    // ========== BUILD BROKER LEDGER FILTER ==========
+    let ledgerFilter = {};
+
+    // Broker filter - handle 'all' properly
+    if (brokerId && brokerId !== 'ALL' && brokerId !== 'all') {
+      if (mongoose.Types.ObjectId.isValid(brokerId)) {
+        ledgerFilter.broker = new mongoose.Types.ObjectId(brokerId);
+      } else {
+        console.log(`Invalid brokerId format: ${brokerId}, skipping broker filter`);
+      }
+    }
+
+    // Branch filter for broker ledger
+    if (branchId && branchId !== 'ALL' && branchId !== 'all') {
+      if (mongoose.Types.ObjectId.isValid(branchId)) {
+        ledgerFilter.branch = new mongoose.Types.ObjectId(branchId);
+      }
+    } else if (!hasAllBranchesAccess && (branchId === 'ALL' || branchId === 'all' || !branchId)) {
+      let accessibleBranchIds = [];
+      if (branchAccess === 'ASSIGNED' && user.accessibleBranches?.length) {
+        accessibleBranchIds = user.accessibleBranches.map(b => b._id);
+      } else if (user.branch?._id) {
+        accessibleBranchIds = [user.branch._id];
+      }
+      
+      if (accessibleBranchIds.length > 0) {
+        ledgerFilter.branch = { $in: accessibleBranchIds };
+      }
+    }
+
+    console.log('Ledger Filter:', JSON.stringify(ledgerFilter, null, 2));
+
+    // ========== FETCH BROKER LEDGERS WITH SUBPAYMENT MODE POPULATION ==========
+    const brokerLedgers = await BrokerLedger.find(ledgerFilter)
+      .populate('broker', 'name mobile email')
+      .populate('branch', 'name address')
+      .populate('transactions.subPaymentMode', 'payment_mode')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    console.log(`Found ${brokerLedgers.length} broker ledgers`);
+
+    // ========== EXTRACT ONLY ON-ACCOUNT CREDIT TRANSACTIONS ==========
+    let transactions = [];
+
+    brokerLedgers.forEach(ledger => {
+      // Filter only CREDIT transactions that are on-account
+      const creditTransactions = ledger.transactions.filter(tx => 
+        tx.type === 'CREDIT' && 
+        tx.isOnAccount === true
+      );
+
+      creditTransactions.forEach(tx => {
+        // Apply date filter
+        const txDate = new Date(tx.date);
+        let include = true;
+
+        if (startDate && new Date(startDate) > txDate) include = false;
+        if (endDate && new Date(endDate) < txDate) include = false;
+
+        // Apply status filter
+        if (status !== 'all') {
+          const expectedStatus = status === 'approved' ? 'Approved' : 'Pending';
+          if (tx.approvalStatus !== expectedStatus) include = false;
+        }
+
+        if (include) {
+          // Get subPaymentMode name properly from populated data
+          let subPaymentModeName = '';
+          if (tx.subPaymentMode) {
+            if (typeof tx.subPaymentMode === 'object' && tx.subPaymentMode.payment_mode) {
+              subPaymentModeName = tx.subPaymentMode.payment_mode;
+            } else if (typeof tx.subPaymentMode === 'string') {
+              subPaymentModeName = tx.subPaymentMode;
+            }
+          }
+
+          transactions.push({
+            ledgerId: ledger._id,
+            broker: ledger.broker,
+            branch: ledger.branch,
+            transaction: {
+              ...tx,
+              subPaymentModeName: subPaymentModeName
+            },
+            currentBalance: ledger.currentBalance
+          });
+        }
+      });
+    });
+
+    console.log(`Found ${transactions.length} on-account payment transactions`);
+
+    // Sort by transaction date (most recent first)
+    transactions.sort((a, b) => new Date(b.transaction.date) - new Date(a.transaction.date));
+
+    // ========== CALCULATE TOTALS ==========
+    const totalAmount = transactions.reduce((sum, item) => sum + (item.transaction.amount || 0), 0);
+    const approvedAmount = transactions
+      .filter(item => item.transaction.approvalStatus === 'Approved')
+      .reduce((sum, item) => sum + (item.transaction.amount || 0), 0);
+    const pendingAmount = transactions
+      .filter(item => item.transaction.approvalStatus === 'Pending')
+      .reduce((sum, item) => sum + (item.transaction.amount || 0), 0);
+
+    const summary = {
+      totalTransactions: transactions.length,
+      totalAmount,
+      approvedAmount,
+      pendingAmount,
+      totalBrokers: new Set(transactions.map(t => t.broker?.name)).size,
+      totalBranches: new Set(transactions.map(t => t.branch?.name)).size
+    };
+
+    // ========== GENERATE EXCEL REPORT ==========
+    if (format === 'excel') {
+      const workbook = new ExcelJS.Workbook();
+
+      let worksheetName = 'Broker On-Account Payments';
+      if (brokerId && brokerId !== 'ALL' && brokerId !== 'all') {
+        const selectedBroker = brokers.find(b => b._id.toString() === brokerId);
+        if (selectedBroker) {
+          worksheetName = `${selectedBroker.name} On-Account Payments`.substring(0, 31);
+        }
+      }
+
+      const worksheet = workbook.addWorksheet(worksheetName, {
+        properties: { defaultRowHeight: 20 },
+        pageSetup: { paperSize: 9, orientation: 'landscape' }
+      });
+
+      // ========== COLUMNS WITH SEPARATE RECEIPT NO AND REFERENCE NO ==========
+      worksheet.columns = [
+        { header: 'Sr. No', key: 'sno', width: 8 },
+        { header: 'Date', key: 'date', width: 15 },
+        { header: 'Broker Name', key: 'brokerName', width: 25 },
+        { header: 'Branch', key: 'branchName', width: 20 },
+        { header: 'Receipt No', key: 'receiptNumber', width: 22 },
+        { header: 'Reference No', key: 'referenceNumber', width: 22 },
+        { header: 'Payment Mode', key: 'paymentMode', width: 15 },
+        { header: 'Sub Payment Mode', key: 'subPaymentMode', width: 18 },
+        { header: 'Amount (₹)', key: 'amount', width: 18 },
+        { header: 'Remark', key: 'remark', width: 35 },
+        { header: 'Approval Status', key: 'approvalStatus', width: 15 }
+      ];
+
+      // Style header row
+      const headerRow = worksheet.getRow(1);
+      headerRow.height = 30;
+      headerRow.eachCell((cell) => {
+        cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E75B5' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+        cell.border = {
+          top: { style: 'thin' }, left: { style: 'thin' },
+          bottom: { style: 'thin' }, right: { style: 'thin' }
+        };
+      });
+
+      // Add data rows
+      transactions.forEach((item, index) => {
+        const tx = item.transaction;
+        const receiptNumber = tx.receiptNumber || '';
+        const referenceNumber = tx.referenceNumber || '';
+        
+        // Get sub payment mode name (already resolved in transaction object)
+        const subPaymentModeDisplay = tx.subPaymentModeName || '';
+        
+        const rowData = {
+          sno: index + 1,
+          date: tx.date ? moment(tx.date).format('DD/MM/YYYY') : '',
+          brokerName: item.broker?.name || 'N/A',
+          branchName: item.branch?.name || 'N/A',
+          receiptNumber: receiptNumber,
+          referenceNumber: referenceNumber,
+          paymentMode: tx.modeOfPayment || '',
+          subPaymentMode: subPaymentModeDisplay,
+          amount: tx.amount || 0,
+          remark: tx.remark || '',
+          approvalStatus: tx.approvalStatus || 'Pending'
+        };
+
+        const row = worksheet.addRow(rowData);
+
+        // Format amount column (column 9)
+        const amountCell = row.getCell(9);
+        if (typeof amountCell.value === 'number') {
+          amountCell.numFmt = '#,##0.00';
+          amountCell.alignment = { horizontal: 'right', vertical: 'middle' };
+        }
+
+        // Color code approval status (column 11)
+        const statusCell = row.getCell(11);
+        if (tx.approvalStatus === 'Approved') {
+          statusCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFC6EFCE' } };
+          statusCell.font = { color: { argb: 'FF006100' }, bold: true };
+        } else if (tx.approvalStatus === 'Pending') {
+          statusCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFC7CE' } };
+          statusCell.font = { color: { argb: 'FF9C0006' }, bold: true };
+        }
+
+        // Alternate row colors
+        if (index % 2 === 0) {
+          row.eachCell({ includeEmpty: true }, (cell) => {
+            if (!cell.fill || cell.fill.fgColor?.argb !== 'FFFFC7CE') {
+              cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } };
+            }
+          });
+        }
+      });
+
+      // ========== TOTALS ROW ==========
+      if (transactions.length > 0) {
+        const totalsRow = worksheet.addRow({
+          sno: '',
+          date: '',
+          brokerName: 'TOTALS',
+          branchName: '',
+          receiptNumber: '',
+          referenceNumber: '',
+          paymentMode: '',
+          subPaymentMode: '',
+          amount: totalAmount,
+          remark: `${transactions.length} Transactions`,
+          approvalStatus: ''
+        });
+
+        totalsRow.eachCell((cell, colNumber) => {
+          cell.font = { bold: true };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2EFDA' } };
+          cell.border = {
+            top: { style: 'medium' }, left: { style: 'thin' },
+            bottom: { style: 'medium' }, right: { style: 'thin' }
+          };
+          
+          if (colNumber === 9 && typeof cell.value === 'number') {
+            cell.numFmt = '#,##0.00';
+            cell.alignment = { horizontal: 'right' };
+          }
+        });
+      }
+
+      // Auto-filter
+      if (worksheet.rowCount > 1) {
+        const lastColLetter = String.fromCharCode(64 + worksheet.columnCount);
+        worksheet.autoFilter = { from: 'A1', to: `${lastColLetter}1` };
+      }
+
+      worksheet.views = [{ state: 'frozen', ySplit: 1 }];
+
+      // ========== SUMMARY SHEET ==========
+      const summarySheet = workbook.addWorksheet('Summary');
+
+      summarySheet.mergeCells('A1:D1');
+      const titleCell = summarySheet.getCell('A1');
+      titleCell.value = 'BROKER ON-ACCOUNT PAYMENTS SUMMARY';
+      titleCell.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
+      titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E75B5' } };
+      titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+      const summaryInfo = [
+        ['Report Generated:', moment().format('DD MMM YYYY HH:mm:ss')],
+        ['Date Range:', startDate && endDate
+          ? `${moment(startDate).format('DD/MM/YYYY')} to ${moment(endDate).format('DD/MM/YYYY')}`
+          : 'All Dates'],
+        ['Broker Filter:', brokerId && brokerId !== 'ALL' && brokerId !== 'all'
+          ? (brokers.find(b => b._id.toString() === brokerId)?.name || brokerId)
+          : 'All Brokers'],
+        ['Branch Filter:', branchId && branchId !== 'ALL' && branchId !== 'all'
+          ? (availableBranches.find(b => b._id.toString() === branchId)?.name || branchId)
+          : 'All Branches'],
+        ['Status Filter:', status === 'all' ? 'All Statuses' : status.toUpperCase()],
+        [''],
+        ['Total Transactions:', summary.totalTransactions],
+        ['Total Amount:', `₹${totalAmount.toLocaleString('en-IN')}`],
+        ['Approved Amount:', `₹${approvedAmount.toLocaleString('en-IN')}`],
+        ['Pending Amount:', `₹${pendingAmount.toLocaleString('en-IN')}`],
+        ['Total Brokers:', summary.totalBrokers],
+        ['Total Branches:', summary.totalBranches]
+      ];
+
+      summaryInfo.forEach(([label, value], idx) => {
+        const rowNum = idx + 3;
+        const labelCell = summarySheet.getCell(`A${rowNum}`);
+        labelCell.value = label;
+        labelCell.font = { bold: true };
+        labelCell.alignment = { horizontal: 'right' };
+        
+        const valueCell = summarySheet.getCell(`B${rowNum}`);
+        valueCell.value = value;
+        valueCell.alignment = { horizontal: 'left' };
+        
+        if (typeof value === 'string' && value.startsWith('₹')) {
+          valueCell.font = { color: { argb: 'FF107C10' }, bold: true };
+        }
+      });
+
+      summarySheet.getColumn('A').width = 30;
+      summarySheet.getColumn('B').width = 40;
+
+      // ========== BROKER-WISE BREAKDOWN ==========
+      const brokerBreakdown = transactions.reduce((acc, item) => {
+        const brokerName = item.broker?.name || 'N/A';
+        if (!acc[brokerName]) {
+          acc[brokerName] = { amount: 0, count: 0, approved: 0, pending: 0 };
+        }
+        acc[brokerName].amount += item.transaction.amount || 0;
+        acc[brokerName].count++;
+        if (item.transaction.approvalStatus === 'Approved') {
+          acc[brokerName].approved += item.transaction.amount || 0;
+        } else {
+          acc[brokerName].pending += item.transaction.amount || 0;
+        }
+        return acc;
+      }, {});
+
+      if (Object.keys(brokerBreakdown).length > 0) {
+        const breakdownStartRow = summaryInfo.length + 5;
+
+        summarySheet.mergeCells(`A${breakdownStartRow}:E${breakdownStartRow}`);
+        const breakdownTitle = summarySheet.getCell(`A${breakdownStartRow}`);
+        breakdownTitle.value = 'BROKER-WISE PAYMENT BREAKDOWN';
+        breakdownTitle.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        breakdownTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E75B5' } };
+        breakdownTitle.alignment = { horizontal: 'center' };
+
+        const breakdownHeaders = ['Broker Name', 'Transactions', 'Total Amount (₹)', 'Approved (₹)', 'Pending (₹)'];
+        breakdownHeaders.forEach((h, ci) => {
+          const cell = summarySheet.getCell(`${String.fromCharCode(65 + ci)}${breakdownStartRow + 1}`);
+          cell.value = h;
+          cell.font = { bold: true };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9E1F2' } };
+          cell.border = {
+            top: { style: 'thin' }, left: { style: 'thin' },
+            bottom: { style: 'thin' }, right: { style: 'thin' }
+          };
+        });
+
+        Object.entries(brokerBreakdown).forEach(([name, data], idx) => {
+          const rowNum = breakdownStartRow + 2 + idx;
+          summarySheet.getCell(`A${rowNum}`).value = name;
+          summarySheet.getCell(`B${rowNum}`).value = data.count;
+          summarySheet.getCell(`B${rowNum}`).alignment = { horizontal: 'center' };
+          summarySheet.getCell(`C${rowNum}`).value = data.amount;
+          summarySheet.getCell(`D${rowNum}`).value = data.approved;
+          summarySheet.getCell(`E${rowNum}`).value = data.pending;
+
+          ['C', 'D', 'E'].forEach(col => {
+            summarySheet.getCell(`${col}${rowNum}`).numFmt = '#,##0.00';
+            summarySheet.getCell(`${col}${rowNum}`).alignment = { horizontal: 'right' };
+          });
+
+          [`A${rowNum}`, `B${rowNum}`, `C${rowNum}`, `D${rowNum}`, `E${rowNum}`].forEach(ref => {
+            summarySheet.getCell(ref).border = {
+              top: { style: 'thin' }, left: { style: 'thin' },
+              bottom: { style: 'thin' }, right: { style: 'thin' }
+            };
+          });
+        });
+      }
+
+      const fileName = `broker_onaccount_payments_${moment().format('YYYY-MM-DD_HH-mm')}.xlsx`;
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      await workbook.xlsx.write(res);
+      return res.end();
+    }
+
+    // ========== JSON FORMAT ==========
+    const formattedTransactions = transactions.map((item, index) => ({
+      srNo: index + 1,
+      date: item.transaction.date ? moment(item.transaction.date).format('DD/MM/YYYY') : null,
+      brokerName: item.broker?.name || 'N/A',
+      brokerId: item.broker?._id,
+      branchName: item.branch?.name || 'N/A',
+      branchId: item.branch?._id,
+      receiptNumber: item.transaction.receiptNumber || '',
+      referenceNumber: item.transaction.referenceNumber || '',
+      paymentMode: item.transaction.modeOfPayment || '',
+      subPaymentMode: item.transaction.subPaymentModeName || '',
+      amount: item.transaction.amount || 0,
+      remark: item.transaction.remark || '',
+      approvalStatus: item.transaction.approvalStatus || 'Pending',
+      approvedBy: item.transaction.approvedBy,
+      approvedAt: item.transaction.approvedAt
+    }));
+
+    return res.status(200).json({
+      success: true,
+      count: transactions.length,
+      summary,
+      data: formattedTransactions,
+      availableBrokers,
+      availableBranches,
+      userAccessInfo: {
+        hasAllBranchesAccess,
+        branchAccess,
+        accessibleBranchesCount: user.accessibleBranches?.length || 0
+      },
+      filters: {
+        brokerId: brokerId || 'all',
+        branchId: branchId || 'all',
+        startDate: startDate || null,
+        endDate: endDate || null,
+        status: status || 'all'
+      }
+    });
+
+  } catch (error) {
+    console.error('Error generating broker on-account report:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error generating broker on-account report',
+      error: error.message,
+      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
+    });
+  }
+};
+
+exports.generateSubdealerOverpaidReport = async (req, res) => {
+  try {
+    const { 
+      branchId, 
+      subdealerId,
+      fromDate,
+      toDate,
+      format = 'excel' 
+    } = req.query;
+
+    const userId = req.user.id;
+    
+    const user = await User.findById(userId)
+      .select('-otp -otpExpires -emailOtp -emailOtpExpires -password')
+      .populate({ path: 'roles', select: 'name isSuperAdmin permissionsCount' })
+      .populate('branch')
+      .populate({
+        path: 'accessibleBranches',
+        model: 'Branch',
+        select: '_id name address city state pincode phone email is_active logo1'
+      })
+      .lean();
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const userRoles = user.roles || [];
+    const isActualSuperAdmin = userRoles.some(role => role.name === "SUPERADMIN") || false;
+    const isSuperAdminFlag = userRoles.some(role => role.isSuperAdmin === true) || false;
+    const branchAccess = user.branchAccess || 'OWN';
+    
+    let hasAllBranchesAccess = false;
+    if (isActualSuperAdmin) {
+      hasAllBranchesAccess = true;
+    } else if (branchAccess === 'ALL') {
+      hasAllBranchesAccess = true;
+    } else if (isSuperAdminFlag) {
+      hasAllBranchesAccess = true;
+    }
+
+    // ========== GET AVAILABLE BRANCHES FOR DROPDOWN ==========
+    let availableBranches = [];
+    
+    if (hasAllBranchesAccess) {
+      availableBranches = await Branch.find({ is_active: true })
+        .select('_id name address city')
+        .sort({ name: 1 })
+        .lean();
+    } else if (branchAccess === 'ASSIGNED' && user.accessibleBranches && user.accessibleBranches.length > 0) {
+      availableBranches = user.accessibleBranches.map(branch => ({
+        _id: branch._id,
+        name: branch.name,
+        address: branch.address,
+        city: branch.city
+      })).sort((a, b) => a.name.localeCompare(b.name));
+    } else if (user.branch) {
+      availableBranches = [{
+        _id: user.branch._id,
+        name: user.branch.name,
+        address: user.branch.address,
+        city: user.branch.city
+      }];
+    }
+    
+    if (availableBranches.length > 1) {
+      availableBranches.unshift({ _id: 'all', name: 'All Branches', address: '', city: '' });
+    }
+
+    // ========== APPLY BRANCH FILTER ==========
+    let branchIds = [];
+    
+    if (!hasAllBranchesAccess) {
+      if (branchAccess === 'ASSIGNED' && user.accessibleBranches && user.accessibleBranches.length > 0) {
+        const accessibleBranchIds = user.accessibleBranches.map(branch => branch._id);
+        
+        if (branchId && branchId !== 'all') {
+          const requestedBranchId = new mongoose.Types.ObjectId(branchId);
+          const hasAccess = accessibleBranchIds.some(id => 
+            id.toString() === requestedBranchId.toString()
+          );
+          if (!hasAccess) {
+            return res.status(403).json({ success: false, message: 'You do not have access to this branch' });
+          }
+          branchIds = [requestedBranchId];
+        } else {
+          branchIds = accessibleBranchIds;
+        }
+      } else {
+        if (user.branch && user.branch._id) {
+          branchIds = [user.branch._id];
+        } else {
+          return res.status(403).json({ success: false, message: 'You do not have access to any branch' });
+        }
+      }
+    } else {
+      if (branchId && branchId !== 'all') {
+        branchIds = [new mongoose.Types.ObjectId(branchId)];
+      }
+    }
+
+    // ========== SUBDEALER FILTER ==========
+    const subdealerQueryFilter = {};
+    if (subdealerId && subdealerId !== 'all') {
+      subdealerQueryFilter._id = new mongoose.Types.ObjectId(subdealerId);
+    }
+    if (branchIds.length > 0) {
+      subdealerQueryFilter.branch = { $in: branchIds };
+    }
+
+    // ========== GET ALL SUBDEALERS ==========
+    const subdealers = await Subdealer.find(subdealerQueryFilter)
+      .populate('branch', 'name')
+      .lean();
+    
+    if (subdealers.length === 0) {
+      const message = 'No subdealers found for the selected branches';
+      if (format === 'excel') {
+        const ExcelJS = require('exceljs');
+        const workbook = new ExcelJS.Workbook();
+        const worksheet = workbook.addWorksheet('Overpaid Report');
+        worksheet.addRow([message]);
+        const fileName = `subdealer_overpaid_report_${moment().format('YYYY-MM-DD_HH-mm-ss')}.xlsx`;
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        await workbook.xlsx.write(res);
+        res.end();
+        return;
+      }
+      return res.status(200).json({
+        success: true,
+        message,
+        data: [],
+        availableBranches,
+        subdealers: []
+      });
+    }
+
+    // ========== GET ALL SUBDEALER IDs ==========
+    const subdealerIds = subdealers.map(s => s._id);
+
+    // ========== BUILD BOOKING QUERY ==========
+    const bookingQuery = {
+      subdealer: { $in: subdealerIds },
+      status: { $nin: ['CANCELLED', 'COMPLETED', 'CANCELLED_APPROVE', 'CANCELLED_REJECTED', 'FREEZZED'] }
+    };
+    
+    // Add date filter if provided
+    if (fromDate || toDate) {
+      bookingQuery.createdAt = {};
+      if (fromDate) {
+        bookingQuery.createdAt.$gte = new Date(fromDate);
+      }
+      if (toDate) {
+        bookingQuery.createdAt.$lte = new Date(toDate);
+      }
+    }
+
+    // ========== FETCH BOOKINGS FOR THESE SUBDEALERS ==========
+    const bookings = await Booking.find(bookingQuery)
+      .populate('model', 'model_name type')
+      .populate('color', 'name')
+      .populate('subdealer', 'name branch')
+      .populate('subdealerUser', 'name email mobile')
+      .lean();
+
+    if (bookings.length === 0) {
+      const message = 'No bookings found for the selected subdealers';
+      if (format === 'excel') {
+        const ExcelJS = require('exceljs');
+        const workbook = new ExcelJS.Workbook();
+        const worksheet = workbook.addWorksheet('Overpaid Report');
+        worksheet.addRow([message]);
+        const fileName = `subdealer_overpaid_report_${moment().format('YYYY-MM-DD_HH-mm-ss')}.xlsx`;
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        await workbook.xlsx.write(res);
+        res.end();
+        return;
+      }
+      return res.status(200).json({
+        success: true,
+        message,
+        data: [],
+        availableBranches,
+        subdealers: subdealers.map(s => ({ _id: s._id, name: s.name, branch: s.branch?.name }))
+      });
+    }
+
+    // ========== GET LEDGER ENTRIES FOR THESE BOOKINGS ==========
+    const bookingIds = bookings.map(b => b._id);
+    
+    const ledgerEntries = await Ledger.find({ 
+      booking: { $in: bookingIds },
+      approvalStatus: 'Approved'
+    }).sort({ receiptDate: 1 }).lean();
+
+    // ========== GROUP LEDGER ENTRIES BY BOOKING ==========
+    const ledgerByBooking = {};
+    ledgerEntries.forEach(entry => {
+      const bookingId = entry.booking.toString();
+      if (!ledgerByBooking[bookingId]) {
+        ledgerByBooking[bookingId] = { credits: 0, debits: 0, entries: [] };
+      }
+      if (entry.isDebit) {
+        ledgerByBooking[bookingId].debits += entry.amount || 0;
+      } else {
+        ledgerByBooking[bookingId].credits += entry.amount || 0;
+      }
+      ledgerByBooking[bookingId].entries.push(entry);
+    });
+
+    // ========== FIND OVERPAID BOOKINGS ==========
+    const overpaidBookings = [];
+
+    for (const booking of bookings) {
+      const bookingLedger = ledgerByBooking[booking._id.toString()] || { credits: 0, debits: 0, entries: [] };
+      
+      const dealAmount = booking.discountedAmount || 0;
+      const totalCredits = bookingLedger.credits;
+      const totalDebits = bookingLedger.debits;
+      
+      // Net received = total credits - total debits
+      const netReceived = totalCredits - totalDebits;
+      
+      // Calculate overpaid amount properly
+      let overpaidAmount = 0;
+      let isOverpaid = false;
+      
+      // Method 1: Check if net received exceeds deal amount
+      if (netReceived > dealAmount) {
+        isOverpaid = true;
+        overpaidAmount = netReceived - dealAmount;
+      }
+      
+      // Method 2: Check chronological overpayment (payment by payment)
+      if (!isOverpaid && bookingLedger.entries.length > 0) {
+        let runningTotal = 0;
+        const sortedEntries = [...bookingLedger.entries].sort((a, b) => 
+          new Date(a.receiptDate) - new Date(b.receiptDate)
+        );
+        
+        for (const entry of sortedEntries) {
+          if (!entry.isDebit) {
+            runningTotal += entry.amount;
+            if (runningTotal > dealAmount) {
+              isOverpaid = true;
+              overpaidAmount = runningTotal - dealAmount;
+              break;
+            }
+          }
+        }
+      }
+      
+      // Only include if overpaid
+      if (isOverpaid && overpaidAmount > 0) {
+        // Get on-account balance for this subdealer
+        const onAccountReceipts = await SubdealerOnAccountRef.find({
+          subdealer: booking.subdealer?._id,
+          approvalStatus: 'Approved',
+          status: { $in: ['OPEN', 'PARTIAL'] }
+        }).lean();
+        
+        const totalOnAccountBalance = onAccountReceipts.reduce((sum, receipt) => sum + (receipt.balance || 0), 0);
+        
+        // Get all payment allocations for this booking
+        const allocations = await SubdealerOnAccountRef.find({
+          'allocations.booking': booking._id
+        }).lean();
+        
+        let allocatedFromOnAccount = 0;
+        allocations.forEach(receipt => {
+          receipt.allocations?.forEach(allocation => {
+            if (allocation.booking && allocation.booking.toString() === booking._id.toString()) {
+              allocatedFromOnAccount += allocation.amount || 0;
+            }
+          });
+        });
+        
+        overpaidBookings.push({
+          // Subdealer Info
+          subdealerId: booking.subdealer?._id || null,
+          subdealerName: booking.subdealer?.name || 'Unknown',
+          branchName: booking.subdealer?.branch?.name || '',
+          branchId: booking.subdealer?.branch?._id || null,
+          
+          // Booking Info
+          bookingId: booking._id,
+          bookingNumber: booking.bookingNumber,
+          bookingDate: booking.createdAt,
+          bookingStatus: booking.status,
+          
+          // Customer Info
+          customerName: booking.customerDetails?.name || '',
+          customerMobile: booking.customerDetails?.mobile1 || '',
+          customerAadhar: booking.customerDetails?.aadharNumber || '',
+          customerPan: booking.customerDetails?.panNo || '',
+          
+          // Vehicle Info
+          modelName: booking.model?.model_name || '',
+          modelType: booking.model?.type || '',
+          colorName: booking.color?.name || '',
+          chassisNumber: booking.chassisNumber || '',
+          
+          // Financial Info
+          dealAmount: dealAmount,
+          totalCredits: totalCredits,
+          totalDebits: totalDebits,
+          netReceived: netReceived,
+          overpaidAmount: overpaidAmount,
+          
+          // On Account Info
+          subdealerOnAccountBalance: totalOnAccountBalance,
+          allocatedFromOnAccount: allocatedFromOnAccount,
+          
+          // Other Info
+          subdealerUser: booking.subdealerUser?.name || '',
+          subdealerUserMobile: booking.subdealerUser?.mobile || '',
+          rtoStatus: booking.rtoStatus || 'pending',
+          allocationDate: booking.approvedAt || booking.createdAt
+        });
+      }
+    }
+
+    // Sort by overpaid amount descending
+    overpaidBookings.sort((a, b) => b.overpaidAmount - a.overpaidAmount);
+
+    // Calculate totals
+    const totals = {
+      totalDealAmount: overpaidBookings.reduce((sum, b) => sum + b.dealAmount, 0),
+      totalCredits: overpaidBookings.reduce((sum, b) => sum + b.totalCredits, 0),
+      totalDebits: overpaidBookings.reduce((sum, b) => sum + b.totalDebits, 0),
+      totalNetReceived: overpaidBookings.reduce((sum, b) => sum + b.netReceived, 0),
+      totalOverpaidAmount: overpaidBookings.reduce((sum, b) => sum + b.overpaidAmount, 0),
+      totalOnAccountBalance: overpaidBookings.reduce((sum, b) => sum + b.subdealerOnAccountBalance, 0)
+    };
+
+    // ========== GENERATE EXCEL REPORT ==========
+    if (format === 'excel') {
+      const ExcelJS = require('exceljs');
+      const workbook = new ExcelJS.Workbook();
+      
+      let worksheetName = 'Subdealer_Overpaid_Report';
+      if (subdealerId && subdealerId !== 'all') {
+        const selectedSubdealer = subdealers.find(s => s._id.toString() === subdealerId);
+        if (selectedSubdealer) {
+          worksheetName = `${selectedSubdealer.name.replace(/[^a-zA-Z0-9]/g, '_')}_Overpaid`;
+        }
+      } else if (branchId && branchId !== 'all') {
+        const selectedBranch = availableBranches.find(b => b._id?.toString() === branchId);
+        if (selectedBranch) {
+          worksheetName = `${selectedBranch.name.replace(/[^a-zA-Z0-9]/g, '_')}_Overpaid`;
+        }
+      }
+      
+      const worksheet = workbook.addWorksheet(worksheetName, {
+        properties: { tabColor: { argb: 'FFFF0000' } }
+      });
+
+      // Headers
+      const headers = [
+        'Sr. No.',
+        'Subdealer Name',
+        'Branch Name',
+        'Booking Number',
+        'Booking Date',
+        'Customer Name',
+        'Customer Mobile',
+        'Model Name',
+        'Model Type',
+        'Color',
+        'Chassis Number',
+        'Deal Amount (₹)',
+        'Total Credits (₹)',
+        'Total Debits (₹)',
+        'Net Received (₹)',
+        'Overpaid Amount (₹)',
+        'On-Account Balance (₹)',
+        'Allocated From On-Account (₹)',
+        'Booking Status',
+        'RTO Status',
+        'Allocation Date',
+        'Subdealer User'
+      ];
+
+      const columns = headers.map((header, index) => {
+        let width = 18;
+        if (header === 'Customer Name') width = 28;
+        else if (header === 'Subdealer Name') width = 25;
+        else if (header === 'Booking Number') width = 16;
+        else if (header === 'Chassis Number') width = 22;
+        else if (header === 'Model Name') width = 22;
+        else if (header.includes('Amount') || header.includes('Balance')) width = 18;
+        else if (header === 'Booking Date' || header === 'Allocation Date') width = 14;
+        else width = 15;
+        
+        return {
+          header,
+          key: `col_${index}`,
+          width
+        };
+      });
+
+      worksheet.columns = columns;
+
+      // Style header row
+      const headerRow = worksheet.getRow(1);
+      headerRow.height = 28;
+      headerRow.eachCell((cell) => {
+        cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11, name: 'Calibri' };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFC00000' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+        cell.border = {
+          top: { style: 'thin' }, left: { style: 'thin' },
+          bottom: { style: 'thin' }, right: { style: 'thin' }
+        };
+      });
+
+      // Add data rows if any overpaid bookings found
+      if (overpaidBookings.length > 0) {
+        overpaidBookings.forEach((booking, idx) => {
+          const rowData = {
+            col_0: idx + 1,
+            col_1: booking.subdealerName,
+            col_2: booking.branchName,
+            col_3: booking.bookingNumber,
+            col_4: booking.bookingDate ? moment(booking.bookingDate).format('DD/MM/YYYY') : '',
+            col_5: booking.customerName,
+            col_6: booking.customerMobile,
+            col_7: booking.modelName,
+            col_8: booking.modelType,
+            col_9: booking.colorName,
+            col_10: booking.chassisNumber,
+            col_11: booking.dealAmount,
+            col_12: booking.totalCredits,
+            col_13: booking.totalDebits,
+            col_14: booking.netReceived,
+            col_15: booking.overpaidAmount,
+            col_16: booking.subdealerOnAccountBalance,
+            col_17: booking.allocatedFromOnAccount,
+            col_18: booking.bookingStatus,
+            col_19: booking.rtoStatus === 'completed' ? 'Completed' : 'Pending',
+            col_20: booking.allocationDate ? moment(booking.allocationDate).format('DD/MM/YYYY') : '',
+            col_21: booking.subdealerUser
+          };
+          worksheet.addRow(rowData);
+        });
+
+        // Format rows
+        const amountColumnIndices = [11, 12, 13, 14, 15, 16, 17]; // 1-based: 12-18
+        const dateColumnIndices = [4, 20]; // 1-based: 4, 20
+        const statusColumnIndices = [18, 19]; // 1-based: 18, 19
+        
+        for (let i = 1; i <= overpaidBookings.length; i++) {
+          const row = worksheet.getRow(i + 1);
+          row.height = 18;
+          
+          // Format amount columns
+          amountColumnIndices.forEach(colIndex => {
+            const cell = row.getCell(colIndex);
+            if (typeof cell.value === 'number') {
+              cell.numFmt = '#,##0.00';
+              cell.alignment = { horizontal: 'right' };
+            }
+          });
+          
+          // Highlight overpaid amount in red
+          const overpaidCell = row.getCell(15);
+          if (overpaidCell.value && overpaidCell.value > 0) {
+            overpaidCell.font = { color: { argb: 'FFFF0000' }, bold: true, size: 11 };
+          }
+          
+          // Highlight on-account balance in green if > 0
+          const onAccountCell = row.getCell(16);
+          if (onAccountCell.value && onAccountCell.value > 0) {
+            onAccountCell.font = { color: { argb: 'FF008000' }, bold: true };
+          }
+          
+          // Center align date columns
+          dateColumnIndices.forEach(colIndex => {
+            const cell = row.getCell(colIndex);
+            if (cell.value) cell.alignment = { horizontal: 'center' };
+          });
+          
+          // Center align status columns with color coding
+          statusColumnIndices.forEach(colIndex => {
+            const cell = row.getCell(colIndex);
+            if (cell.value) cell.alignment = { horizontal: 'center' };
+            
+            if (colIndex === 18) { // Booking Status
+              if (cell.value === 'ALLOCATED') cell.font = { color: { argb: 'FF008000' } };
+              else if (cell.value === 'PENDING') cell.font = { color: { argb: 'FFFF8C00' } };
+            }
+            if (colIndex === 19) { // RTO Status
+              if (cell.value === 'Completed') cell.font = { color: { argb: 'FF008000' } };
+              else if (cell.value === 'Pending') cell.font = { color: { argb: 'FFFF0000' } };
+            }
+          });
+        }
+
+        // Add totals row
+        const totalsRow = worksheet.addRow({});
+        totalsRow.height = 24;
+        
+        totalsRow.getCell(1).value = 'TOTALS:';
+        totalsRow.getCell(12).value = totals.totalDealAmount;
+        totalsRow.getCell(13).value = totals.totalCredits;
+        totalsRow.getCell(14).value = totals.totalDebits;
+        totalsRow.getCell(15).value = totals.totalNetReceived;
+        totalsRow.getCell(16).value = totals.totalOverpaidAmount;
+        totalsRow.getCell(17).value = totals.totalOnAccountBalance;
+        
+        totalsRow.eachCell((cell, colNumber) => {
+          cell.font = { bold: true, size: 11 };
+          if (colNumber >= 12 && colNumber <= 17) {
+            cell.numFmt = '#,##0.00';
+            cell.alignment = { horizontal: 'right' };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2F2' } };
+            cell.border = {
+              top: { style: 'thin' }, left: { style: 'thin' },
+              bottom: { style: 'thin' }, right: { style: 'thin' }
+            };
+          } else if (colNumber === 1) {
+            cell.alignment = { horizontal: 'right' };
+            cell.font = { bold: true, size: 11 };
+          }
+        });
+      } else {
+        // No overpaid bookings found
+        worksheet.addRow(['No overpaid bookings found for the selected criteria']);
+        const noDataRow = worksheet.getRow(2);
+        noDataRow.getCell(1).font = { italic: true, color: { argb: 'FF808080' } };
+      }
+
+      // Add auto-filter
+      if (worksheet.rowCount > 1 && overpaidBookings.length > 0) {
+        const lastColLetter = String.fromCharCode(64 + worksheet.columnCount);
+        worksheet.autoFilter = { from: 'A1', to: `${lastColLetter}${worksheet.rowCount}` };
+      }
+
+      // Freeze header row
+      worksheet.views = [{ state: 'frozen', ySplit: 1 }];
+
+      const fileName = `subdealer_overpaid_report_${moment().format('YYYY-MM-DD_HH-mm-ss')}.xlsx`;
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      await workbook.xlsx.write(res);
+      res.end();
+
+    } else {
+      // ========== RETURN JSON RESPONSE ==========
+      res.status(200).json({
+        success: true,
+        count: overpaidBookings.length,
+        totals,
+        data: overpaidBookings,
+        availableBranches,
+        subdealers: subdealers.map(s => ({ 
+          _id: s._id, 
+          name: s.name, 
+          branchId: s.branch?._id,
+          branchName: s.branch?.name 
+        })),
+        filters: { branchId, subdealerId, fromDate, toDate },
+        generatedAt: new Date(),
+        summary: {
+          totalSubdealersWithOverpaid: [...new Set(overpaidBookings.map(b => b.subdealerId))].length,
+          totalOverpaidBookings: overpaidBookings.length,
+          totalOverpaidAmount: totals.totalOverpaidAmount,
+          averageOverpaidAmount: overpaidBookings.length > 0 ? totals.totalOverpaidAmount / overpaidBookings.length : 0
+        }
+      });
+    }
+
+  } catch (error) {
+    console.error('Error generating subdealer overpaid report:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error generating subdealer overpaid report',
       error: error.message,
       stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
     });

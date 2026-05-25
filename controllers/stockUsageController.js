@@ -10,7 +10,6 @@ import User from "../models/User.js";
 import EntityStockUsage from "../models/EntityStockUsage.js";
 import ReturnRecord from "../models/ReturnRecord.js";
 import ReplacementRecord from "../models/ReplacementRecord.js";
-
 const checkStockUsagePermissions = (req, requiredPermissions = []) => {
   const userPermissions = req.user.role?.permissions || [];
   const usageModule = userPermissions.find((perm) => perm.module === "Usage");
@@ -18,7 +17,6 @@ const checkStockUsagePermissions = (req, requiredPermissions = []) => {
   if (!usageModule) {
     return { hasAccess: false, permissions: {} };
   }
-
   const permissions = {
     manage_usage_own_center: usageModule.permissions.includes(
       "manage_usage_own_center"
@@ -37,7 +35,7 @@ const checkStockUsagePermissions = (req, requiredPermissions = []) => {
       "accept_damage_return"
     ),
   };
-
+  
   const hasRequiredPermission = requiredPermissions.some(
     (perm) => permissions[perm]
   );

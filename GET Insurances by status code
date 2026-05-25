@@ -1,0 +1,215 @@
+// GET Insurances by status (RBAC applied)
+exports.getInsuranceByStatus = async (req, res) => {
+    try {
+      const status = (req.params.status || '').toUpperCase();
+      const { 
+        branch, 
+        page = 1, 
+        limit = 100,
+        search,
+        bookingNumber,
+        customerName,
+        customerMobile,
+        chassisNumber,
+        insuranceProvider,
+        startDate,
+        endDate
+      } = req.query;
+      
+      // Parse page and limit to integers
+      const pageNum = parseInt(page);
+      const limitNum = parseInt(limit);
+      const skip = (pageNum - 1) * limitNum;
+  
+      // ---- RBAC (same logic you use in getAllBookings) ----
+      const userRoles = req.user.roles.map(role => role.name);
+      const isSuperAdmin = userRoles.includes('SUPERADMIN');
+      const isSalesExecutive = userRoles.includes('SALES_EXECUTIVE');
+  
+      // We'll restrict by the set of accessible bookings unless SUPERADMIN without a branch filter.
+      let insuranceFilter = { status };
+      
+      // Add insurance provider filter
+      if (insuranceProvider) {
+        insuranceFilter.insuranceProvider = insuranceProvider;
+      }
+      
+      if (!(isSuperAdmin && !branch)) {
+        const bookingFilter = {};
+  
+        if (!isSuperAdmin) {
+          if (isSalesExecutive) {
+            // Sales Executive → only own bookings
+            bookingFilter.$or = [
+              { createdBy: req.user._id },
+              { salesExecutive: req.user._id }
+            ];
+          } else {
+            // Any other role → only branch bookings
+            if (req.user.branch) {
+              bookingFilter.branch = req.user.branch;
+            } else {
+              bookingFilter.branch = null; // if branch not assigned → no results
+            }
+          }
+        } else if (branch) {
+          // SuperAdmin can filter by branch if specified
+          bookingFilter.branch = branch;
+        }
+  
+        // Add search filters to bookingFilter
+        if (search) {
+          bookingFilter.$or = [
+            { bookingNumber: { $regex: search, $options: 'i' } },
+            { chassisNumber: { $regex: search, $options: 'i' } },
+            { 'customerDetails.name': { $regex: search, $options: 'i' } },
+            { 'customerDetails.mobile1': { $regex: search, $options: 'i' } }
+          ];
+        }
+  
+        if (bookingNumber) {
+          bookingFilter.bookingNumber = { $regex: bookingNumber, $options: 'i' };
+        }
+  
+        if (customerName) {
+          bookingFilter['customerDetails.name'] = { $regex: customerName, $options: 'i' };
+        }
+  
+        if (customerMobile) {
+          bookingFilter['customerDetails.mobile1'] = { $regex: customerMobile, $options: 'i' };
+        }
+  
+        if (chassisNumber) {
+          bookingFilter.chassisNumber = { $regex: chassisNumber, $options: 'i' };
+        }
+  
+        // Date range filter
+        if (startDate || endDate) {
+          bookingFilter.createdAt = {};
+          if (startDate) {
+            bookingFilter.createdAt.$gte = new Date(startDate);
+          }
+          if (endDate) {
+            bookingFilter.createdAt.$lte = new Date(endDate);
+          }
+        }
+  
+        // Collect accessible booking ids
+        const accessibleBookings = await Booking.find(bookingFilter).select('_id').lean();
+        const allowedBookingIds = accessibleBookings.map(b => b._id);
+  
+        if (allowedBookingIds.length === 0) {
+          return res.status(200).json({
+            success: true,
+            count: 0,
+            totalCount: 0,
+            data: [],
+            pagination: {
+              total: 0,
+              page: pageNum,
+              limit: limitNum,
+              totalPages: 0,
+              hasNextPage: false,
+              hasPrevPage: false
+            }
+          });
+        }
+  
+        insuranceFilter.booking = { $in: allowedBookingIds };
+      } else {
+        // For SuperAdmin without branch filter, add search to insuranceFilter
+        if (search) {
+          insuranceFilter.$or = [
+            { policyNumber: { $regex: search, $options: 'i' } },
+            { rsaPolicyNumber: { $regex: search, $options: 'i' } },
+            { cmsPolicyNumber: { $regex: search, $options: 'i' } }
+          ];
+        }
+      }
+  
+      // Get total count for pagination
+      const totalCount = await Insurance.countDocuments(insuranceFilter);
+  
+      let insurances = await Insurance.find(insuranceFilter)
+        .populate({
+          path: "booking",
+          select:
+            "bookingNumber chassisNumber customerDetails.name customerDetails.mobile1 model payment createdAt",
+          populate: [
+            {
+              path: "model",
+              select: "model_name type",
+            },
+            {
+              path: "payment.financer",
+              select: "name code",
+            }
+          ],
+        })
+        .populate("insuranceProviderDetails")
+        .populate("createdBy", "name email")
+        .populate("approvedBy", "name email")
+        .sort({ _id: -1 })
+        .skip(skip)
+        .limit(limitNum);
+  
+      // Shape the response
+      insurances = insurances.map((item) => {
+        const obj = item.toObject();
+        const booking = obj.booking;
+  
+        if (booking) {
+          const paymentType = booking.payment?.type || null;
+          const financerName = booking.payment?.financer?.name || null;
+          
+          obj.booking = {
+            id: booking.id,
+            bookingId: booking.id,
+            bookingNumber: booking.bookingNumber,
+            chassisNumber: booking.chassisNumber,
+            customerName: booking.customerDetails?.name || "",
+            customerMobile: booking.customerDetails?.mobile1 || "",
+            bookingDate: booking.createdAt,
+            model: booking.model
+              ? {
+                  model_name: booking.model.model_name,
+                  type: booking.model.type,
+                }
+              : null,
+            paymentType: paymentType,
+            financerName: financerName,
+          };
+        }
+  
+        delete obj.internalNotes;
+        return obj;
+      });
+  
+      const totalPages = Math.ceil(totalCount / limitNum);
+      const hasNextPage = pageNum < totalPages;
+      const hasPrevPage = pageNum > 1;
+  
+      res.status(200).json({
+        success: true,
+        count: insurances.length,
+        totalCount: totalCount,
+        data: insurances,
+        pagination: {
+          total: totalCount,
+          page: pageNum,
+          limit: limitNum,
+          totalPages: totalPages,
+          hasNextPage: hasNextPage,
+          hasPrevPage: hasPrevPage
+        }
+      });
+    } catch (err) {
+      console.error("Error fetching insurances by status:", err);
+      res.status(500).json({
+        success: false,
+        message: "Server error",
+        error: err.message,
+      });
+    }
+  };
+

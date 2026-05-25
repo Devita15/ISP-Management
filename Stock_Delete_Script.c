@@ -1,8 +1,6 @@
 // Get the center ID
-var centerId = ObjectId("69217f7b688830141da10532");
-
+var centerId = ObjectId("6920459d1f4d11d2c88e46d6");
 print("Deleting stock data for center:", centerId);
-
 // Delete all collections
 var result1 = db.centerstocks.deleteMany({ center: centerId });
 print("centerstocks deleted:", result1.deletedCount);
@@ -30,10 +28,8 @@ var result4 = db.stockusages.deleteMany({
     ]
 });
 print("stockusages deleted:", result4.deletedCount);
-
 var result5 = db.centerreturns.deleteMany({ center: centerId });
 print("centerreturns deleted:", result5.deletedCount);
-
 var result6 = db.outletstocks.deleteMany({ outlet: centerId });
 print("outletstocks deleted:", result6.deletedCount);
 

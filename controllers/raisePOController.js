@@ -162,6 +162,61 @@ export const createRaisePO = async (req, res) => {
   }
 };
 
+export const changeRejectedToPending = async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    // Find the PO
+    const raisePO = await RaisePO.findById(id)
+      .populate("vendor")
+      .populate("outlet")
+      .populate("products.product")
+      .populate("createdBy")
+      .populate("approvedBy");
+
+    if (!raisePO) {
+      return res.status(404).json({
+        success: false,
+        message: "Purchase Order not found",
+      });
+    }
+
+    // Check if status is rejected or approved
+    if (raisePO.status !== "rejected" && raisePO.status !== "approved") {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot change status from '${raisePO.status}' to pending. Only rejected or approved POs can be changed to pending.`,
+      });
+    }
+
+    // Update status back to pending
+    raisePO.status = "pending";
+    raisePO.approvedBy = undefined;
+    raisePO.approvedAt = undefined;
+    raisePO.updatedAt = new Date();
+    
+    await raisePO.save();
+
+    // Return the updated PO with populated fields
+    const updatedPO = await RaisePO.findById(id)
+      .populate("vendor")
+      .populate("outlet")
+      .populate("products.product")
+      .populate("createdBy")
+      .populate("approvedBy")
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      message: "Purchase Order status changed to pending successfully",
+      data: updatedPO,
+    });
+  } catch (error) {
+    console.error("Error changing PO status:", error);
+    handleControllerError(error, res);
+  }
+};
+
 export const getAllRaisePO = async (req, res) => {
   try {
     const { hasAccess, permissions, userCenter } =
@@ -481,7 +536,6 @@ export const rejectRaisePO = async (req, res) => {
     handleControllerError(error, res);
   }
 };
-
 export const getLatestVoucherNumber = async (req, res) => {
   try {
     const { financialYear } = req.query;
@@ -493,21 +547,31 @@ export const getLatestVoucherNumber = async (req, res) => {
       });
     }
     
-    const query = {
-      voucherNo: { 
-        $regex: `^STELE/\\d{2}/${financialYear}$`
-      }
-    };
+    // Get the latest voucher number for the financial year
+    const latestVoucher = await RaisePO.findOne({
+      voucherNo: { $regex: `STELE/\\d{2}/${financialYear}$` }
+    }).sort({ createdAt: -1 });
     
-    const latestVoucher = await RaisePO.findOne(query)
-      .sort({ createdAt: -1 })
-      .select('voucherNo');
+    // Get the current counter value
+    const counter = await Counter.findOne({
+      name: "raisePO",
+      financialYear: financialYear
+    });
+    
+    let nextNumber = 1;
+    if (counter) {
+      nextNumber = counter.sequence + 1;
+    }
+    
+    const nextSequenceStr = nextNumber.toString().padStart(2, '0');
+    const nextVoucherNo = `STELE/${nextSequenceStr}/${financialYear}`;
     
     res.status(200).json({
       success: true,
       data: {
-        voucherNo: latestVoucher?.voucherNo || null,
-        financialYear
+        currentLatestVoucher: latestVoucher?.voucherNo || null,
+        nextVoucherNumber: nextVoucherNo,
+        financialYear: financialYear
       }
     });
     

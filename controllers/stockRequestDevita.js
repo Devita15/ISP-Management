@@ -3101,9 +3101,6 @@ export const validateSerialNumbers = async (req, res) => {
 //     });
 //   }
 // };
-
-
-
 export const approveStockRequest = async (req, res) => {
   try {
     const { hasAccess, permissions, userCenter } = checkStockRequestPermissions(
@@ -8809,4 +8806,4 @@ export const updateCenterChallanApproval = async (req, res) => {
           : "Internal server error",
     })
   }
-};  
+}; 
